@@ -4,7 +4,7 @@
 # No bats, no root, no real chrome: stubs in a temp PATH.
 set -u
 
-REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+REPO_ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
 SESSION_BIN="$REPO_ROOT/bin/cros-session"
 SHELL_BIN="$REPO_ROOT/bin/cros-shell"
 SYS_PATH="$PATH"
@@ -69,16 +69,18 @@ EOF
 
 # stub_recorder <dir> <name>: stub recording invocation, exit 0.
 stub_recorder() {
-  cat >"$1/$2" <<EOF
+  cat >"$1/$2" <<'EOF'
 #!/bin/sh
-out="\${CROS_STUB_OUT:?}"
+out="${CROS_STUB_OUT:?}"
+name=$(basename -- "$0")
 {
-  printf 'name=$2\n'
-  printf 'args:'; printf ' <%s>' "\$@"; printf '\n'
+  printf 'name=%s\n' "$name"
+  printf 'args:'; printf ' <%s>' "$@"; printf '\n'
   for v in DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS; do
-    eval "printf '%s=%s\n' \"\$v\" \"\${\$v-(unset)}\""
+    val=$(eval "printf '%s' \"\${$v-(unset)}\"")
+    printf '%s=%s\n' "$v" "$val"
   done
-} >"\$out/$2.env"
+} >"$out/$name.env"
 exit 0
 EOF
   chmod +x "$1/$2"

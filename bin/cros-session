@@ -1,0 +1,455 @@
+#!/bin/sh
+# cros-session: the Cros Wayland session.
+#
+# Runs Ash (via cros-shell) as the desktop compositor on DRM/libseat, with
+# software-GL fallback on GPU-less machines, an X11 bridge for legacy apps,
+# and the Cros helper daemons when no service manager supervises them.
+# No host compositor underneath: the session never starts weston.
+#
+# Key environment (see data/features.conf and docs/ for the full list):
+#   CROS_OZONE_PLATFORM (drm), CROS_SHELL_ONLY (1),
+#   CROS_SESSION_DRY_RUN (0): print the session plan, start nothing.
+#   CROS_SESSION_ON_EXIT (restart): "exit" runs chrome once (tests, kiosks).
+set -u
+
+SHELL_BIN="${CROS_SHELL_BIN:-/usr/bin/cros-shell}"
+FEATURES_CONF="${CROS_FEATURES_CONF:-/etc/cros/features.conf}"
+USER_CONF_DIR="${CROS_USER_CONF_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/cros}"
+
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] \
+    && command -v dbus-run-session >/dev/null 2>&1; then
+  exec dbus-run-session -- "$0" "$@"
+fi
+
+XDG_CURRENT_DESKTOP="Cros"
+XDG_SESSION_TYPE="wayland"
+XDG_SESSION_DESKTOP="cros"
+EXO_WAYLAND_DISPLAY="${EXO_WAYLAND_DISPLAY:-exo-wayland-0}"
+export XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP
+export EXO_WAYLAND_DISPLAY
+
+CREATED_RUNTIME_DIR=""
+HELPER_PID=""
+XW_PID=""
+CHROME_STATUS=0
+
+cleanup() {
+  status=$?
+  if [ -n "$XW_PID" ]; then
+    kill "$XW_PID" 2>/dev/null || true
+    wait "$XW_PID" 2>/dev/null || true
+    XW_PID=""
+  fi
+  if [ -n "$HELPER_PID" ]; then
+    kill "$HELPER_PID" 2>/dev/null || true
+    wait "$HELPER_PID" 2>/dev/null || true
+    HELPER_PID=""
+  fi
+  if [ -n "$CREATED_RUNTIME_DIR" ] && [ -d "$CREATED_RUNTIME_DIR" ]; then
+    rm -rf "$CREATED_RUNTIME_DIR"
+  fi
+  exit "$status"
+}
+
+trap cleanup EXIT INT TERM
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ] \
+    || [ ! -w "$XDG_RUNTIME_DIR" ]; then
+  CREATED_RUNTIME_DIR=$(mktemp -d "/tmp/cros-runtime-$(id -u).XXXXXX")
+  chmod 700 "$CREATED_RUNTIME_DIR"
+  XDG_RUNTIME_DIR="$CREATED_RUNTIME_DIR"
+  export XDG_RUNTIME_DIR
+fi
+
+# Same precedence as cros-shell: environment wins, then user conf, then the
+# system features file. Only CROS_* names are read.
+cros_apply_conf() {
+  [ -r "$1" ] || return 0
+  key=""; value=""
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    case "$key" in
+      CROS_*) ;;
+      *) continue ;;
+    esac
+    case "$key" in *[!A-Za-z0-9_]* | "") continue ;; esac
+    case "$value" in
+      '"'*'"') value=$(printf '%s' "$value" | sed 's/^"//; s/"$//') ;;
+    esac
+    case "$value" in
+      "'"*)
+        case "$value" in
+          *"'") value=$(printf '%s' "$value" | sed "s/^'//; s/'\$//") ;;
+        esac
+        ;;
+    esac
+    if eval "[ -n \"\${$key+x}\" ]"; then
+      continue
+    fi
+    eval "$key=\"\$value\""
+    eval "export $key"
+  done <"$1"
+  return 0
+}
+
+# User dir first: each layer only fills unset variables, so the first layer
+# read wins: environment > user conf > system features file.
+if [ -d "$USER_CONF_DIR" ]; then
+  for conf in "$USER_CONF_DIR"/*.conf; do
+    [ -e "$conf" ] || continue
+    cros_apply_conf "$conf"
+  done
+fi
+cros_apply_conf "$FEATURES_CONF"
+
+# Append a dir to a colon list only when missing.
+cros_list_append() {
+  # $1 = list, $2 = entry; prints the new list.
+  if [ -z "$1" ]; then
+    printf '%s' "$2"; return
+  fi
+  case ":$1:" in
+    *":$2:"*) printf '%s' "$1" ;;
+    *) printf '%s:%s' "$1" "$2" ;;
+  esac
+}
+
+# Prepend a dir to a colon list only when missing.
+cros_list_prepend() {
+  if [ -z "$1" ]; then
+    printf '%s' "$2"; return
+  fi
+  case ":$1:" in
+    *":$2:"*) printf '%s' "$1" ;;
+    *) printf '%s:%s' "$2" "$1" ;;
+  esac
+}
+
+# Native apps of any origin are first-class: Flatpak exports join the data
+# dirs so store apps show up in the launcher and shelf.
+XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+XDG_DATA_DIRS=$(cros_list_append "$XDG_DATA_DIRS" "/var/lib/flatpak/exports/share")
+XDG_DATA_DIRS=$(cros_list_append "$XDG_DATA_DIRS" \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share")
+export XDG_DATA_DIRS
+
+# Session-owned config overlay (theme, portals, mime): the static layer ships
+# in $CROS_XDG_DIR, generated files go in the runtime dir (see theme setup).
+XDG_CONFIG_DIRS="${XDG_CONFIG_DIRS:-/etc/xdg}"
+CROS_XDG_DIR="${CROS_XDG_DIR:-/usr/share/cros/xdg}"
+CROS_XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR/cros/xdg"
+if [ -d "$CROS_XDG_DIR" ]; then
+  XDG_CONFIG_DIRS=$(cros_list_prepend "$XDG_CONFIG_DIRS" "$CROS_XDG_DIR")
+fi
+# Generated per-session layer (theme step creates it); a previous session
+# never leaks in because the path is under this session's runtime dir.
+if [ -d "$CROS_XDG_RUNTIME_DIR" ]; then
+  XDG_CONFIG_DIRS=$(cros_list_prepend "$XDG_CONFIG_DIRS" "$CROS_XDG_RUNTIME_DIR")
+fi
+export XDG_CONFIG_DIRS
+
+CROS_OZONE_PLATFORM="${CROS_OZONE_PLATFORM:-drm}"
+if [ "$CROS_OZONE_PLATFORM" = "auto" ]; then
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    CROS_OZONE_PLATFORM="wayland"
+  else
+    CROS_OZONE_PLATFORM="drm"
+  fi
+  export CROS_OZONE_PLATFORM
+fi
+
+# GPU preflight: decide before chrome starts whether the desktop renders in
+# software. A render node that exists but cannot be opened is a permissions
+# fault on a machine with a GPU, so on the drm platform that refuses the
+# session instead of hiding the fault behind a slower desktop.
+CROS_DRI_DIR="${CROS_DRI_DIR:-/dev/dri}"
+CROS_SYSFS_DRM="${CROS_SYSFS_DRM:-/sys/class/drm}"
+
+# 0 when the node has 3D behind it (or when that cannot be told: virtio-gpu
+# publishes a node even with no host 3D, which then has no Mesa driver).
+render_node_has_3d() {
+  base=$(basename -- "$1")
+  device=$(readlink -f "$CROS_SYSFS_DRM/$base/device" 2>/dev/null) || return 0
+  for virtio in "$device"/virtio*; do
+    [ -r "$virtio/features" ] || continue
+    driver=$(readlink -f "$virtio/driver" 2>/dev/null) || continue
+    case "$driver" in */virtio_gpu) ;; *) continue ;; esac
+    first=$(head -c 1 "$virtio/features" 2>/dev/null) || continue
+    [ "$first" = "1" ] || return 1
+  done
+  return 0
+}
+
+cros_gpu_preflight() {
+  if [ "$CROS_OZONE_PLATFORM" = "drm" ] && [ ! -d "$CROS_DRI_DIR" ]; then
+    echo "cros-session: $CROS_DRI_DIR is absent; no display device." >&2
+    return 78
+  fi
+  found=0; usable=0; no3d=0
+  for node in "$CROS_DRI_DIR"/renderD*; do
+    [ -e "$node" ] || continue
+    found=1
+    if ! render_node_has_3d "$node"; then
+      no3d=1; continue
+    fi
+    if [ -r "$node" ] && [ -w "$node" ]; then
+      usable=1; break
+    fi
+  done
+  if [ "${CROS_FORCE_SOFTWARE_RENDERING:-0}" = "1" ]; then
+    CROS_SOFTWARE_RENDERING=1
+  elif [ "$usable" = "1" ]; then
+    CROS_SOFTWARE_RENDERING=0
+  elif [ "$found" = "1" ] && [ "$no3d" = "0" ] \
+      && [ "$CROS_OZONE_PLATFORM" = "drm" ]; then
+    echo "cros-session: render device present but not openable (groups?)." >&2
+    return 78
+  elif [ "${CROS_ALLOW_SOFTWARE_RENDERER:-1}" = "1" ]; then
+    CROS_SOFTWARE_RENDERING=1
+  else
+    echo "cros-session: no usable GPU render device." >&2
+    return 78
+  fi
+  export CROS_SOFTWARE_RENDERING
+  if [ "$CROS_SOFTWARE_RENDERING" = "1" ] \
+      && command -v logger >/dev/null 2>&1; then
+    logger -t cros-session -- "no usable GPU; software rendering" \
+      2>/dev/null || true
+  fi
+  return 0
+}
+
+if ! cros_gpu_preflight; then
+  exit 78
+fi
+
+# X11 bridge planning: picked once, before the first launch, because Ash
+# reads the display from its environment. The bridge itself starts per
+# launch (it is an exo client and ends with the desktop).
+CROS_X11_SOCKET_DIR="${CROS_X11_SOCKET_DIR:-/tmp/.X11-unix}"
+CROS_X11_LOCK_DIR="${CROS_X11_LOCK_DIR:-/tmp}"
+
+pick_x11_display() {
+  n=0
+  while [ "$n" -lt 64 ]; do
+    if [ ! -e "$CROS_X11_SOCKET_DIR/X$n" ] \
+        && [ ! -e "$CROS_X11_LOCK_DIR/.X$n-lock" ]; then
+      printf ':%s\n' "$n"
+      return 0
+    fi
+    n=$((n + 1))
+  done
+  return 1
+}
+
+X11_DISPLAY_PICKED=""
+if [ "${CROS_XWAYLAND:-auto}" != "0" ] \
+    && command -v xwayland-satellite >/dev/null 2>&1; then
+  if [ -n "${CROS_X11_DISPLAY:-}" ]; then
+    X11_DISPLAY_PICKED="$CROS_X11_DISPLAY"
+  else
+    X11_DISPLAY_PICKED=$(pick_x11_display) || X11_DISPLAY_PICKED=""
+  fi
+fi
+if [ -n "$X11_DISPLAY_PICKED" ]; then
+  CROS_HOST_APP_X11_DISPLAY="$X11_DISPLAY_PICKED"
+  DISPLAY="$X11_DISPLAY_PICKED"
+  export CROS_HOST_APP_X11_DISPLAY DISPLAY
+fi
+
+CROS_LOG_DIR="${CROS_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cros}"
+if ! mkdir -p "$CROS_LOG_DIR" 2>/dev/null; then
+  CROS_LOG_DIR="${TMPDIR:-/tmp}/cros-log-$(id -u)"
+  mkdir -p "$CROS_LOG_DIR" 2>/dev/null || CROS_LOG_DIR=""
+fi
+
+# Helpers: started here as plain child processes when no service manager
+# supervises them. Detection never shells out to a manager CLI: an explicit
+# marker from the manager setup, or the bus name already owned.
+helpers_managed() {
+  if [ "${CROS_HELPERS_MANAGED:-0}" = "1" ]; then
+    return 0
+  fi
+  if command -v dbus-send >/dev/null 2>&1 \
+      && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    if dbus-send --session --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner \
+        string:org.cros.Power 2>/dev/null | grep -q 'boolean true'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+HELPERS_STATE="disabled"
+start_helpers() {
+  if [ "${CROS_HELPERS:-auto}" = "0" ]; then
+    HELPERS_STATE="disabled"; return 0
+  fi
+  if [ "${CROS_HELPERS:-auto}" != "1" ] && helpers_managed; then
+    HELPERS_STATE="managed"; return 0
+  fi
+  if ! command -v "${CROS_HELPERS_RUN_BIN:-cros-helpers-run}" >/dev/null 2>&1; then
+    echo "cros-session: helpers not supervised and cros-helpers-run missing." >&2
+    HELPERS_STATE="missing"; return 0
+  fi
+  if [ -n "$CROS_LOG_DIR" ]; then
+    "${CROS_HELPERS_RUN_BIN:-cros-helpers-run}" --user \
+      >>"$CROS_LOG_DIR/helpers.log" 2>&1 &
+  else
+    "${CROS_HELPERS_RUN_BIN:-cros-helpers-run}" --user >/dev/null 2>&1 &
+  fi
+  HELPER_PID="$!"
+  HELPERS_STATE="started"
+}
+
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment \
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+    EXO_WAYLAND_DISPLAY XDG_DATA_DIRS XDG_CONFIG_DIRS \
+    WAYLAND_DISPLAY DISPLAY 2>/dev/null || true
+fi
+
+if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
+  if [ "${CROS_HELPERS:-auto}" = "0" ]; then
+    HELPERS_STATE="disabled"
+  elif [ "${CROS_HELPERS:-auto}" != "1" ] && helpers_managed; then
+    HELPERS_STATE="managed"
+  elif command -v "${CROS_HELPERS_RUN_BIN:-cros-helpers-run}" >/dev/null 2>&1; then
+    HELPERS_STATE="would-start"
+  else
+    HELPERS_STATE="missing"
+  fi
+  printf 'mode=dbus-run-session\n'
+  printf 'shell_bin=%s\n' "$SHELL_BIN"
+  printf 'ozone_platform=%s\n' "$CROS_OZONE_PLATFORM"
+  printf 'software_rendering=%s\n' "$CROS_SOFTWARE_RENDERING"
+  printf 'shell_only=%s\n' "${CROS_SHELL_ONLY:-1}"
+  printf 'helpers=%s\n' "$HELPERS_STATE"
+  if [ -n "$X11_DISPLAY_PICKED" ]; then
+    printf 'xwayland=would-start\nx11_display=%s\n' "$X11_DISPLAY_PICKED"
+  elif [ "${CROS_XWAYLAND:-auto}" = "0" ]; then
+    printf 'xwayland=disabled\nx11_display=none\n'
+  else
+    printf 'xwayland=missing\nx11_display=none\n'
+  fi
+  printf 'xdg_data_dirs=%s\n' "$XDG_DATA_DIRS"
+  printf 'xdg_config_dirs=%s\n' "$XDG_CONFIG_DIRS"
+  printf 'launch_command=%s' "$SHELL_BIN"
+  for arg in "$@"; do
+    printf ' <%s>' "$arg"
+  done
+  printf '\n'
+  exit 0
+fi
+
+start_helpers
+
+# X11 application defaults (xrdb merges the session file first so the
+# user's own ~/.Xresources wins). Runs after the X socket shows up.
+load_x11_resources() {
+  command -v xrdb >/dev/null 2>&1 || return 0
+  [ -n "$X11_DISPLAY_PICKED" ] || return 0
+  num=$(printf '%s' "$X11_DISPLAY_PICKED" | sed 's/^://')
+  sock="$CROS_X11_SOCKET_DIR/X$num"
+  waited=0
+  while [ ! -S "$sock" ] && [ "$waited" -lt 40 ]; do
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  [ -S "$sock" ] || return 0
+  for res in "${CROS_XRESOURCES:-/usr/share/cros/Xresources}" "$HOME/.Xresources"; do
+    [ -r "$res" ] || continue
+    DISPLAY="$X11_DISPLAY_PICKED" xrdb -merge "$res" 2>/dev/null || \
+      DISPLAY="$X11_DISPLAY_PICKED" xrdb -nocpp -merge "$res" 2>/dev/null || true
+  done
+}
+
+start_x11_bridge() {
+  [ -n "$X11_DISPLAY_PICKED" ] || return 0
+  socket="$XDG_RUNTIME_DIR/$EXO_WAYLAND_DISPLAY"
+  timeout="${CROS_EXO_SOCKET_TIMEOUT:-30}"
+  xw_log="/dev/null"
+  [ -n "$CROS_LOG_DIR" ] && xw_log="$CROS_LOG_DIR/xwayland-satellite.log"
+  (
+    if [ "$timeout" != "0" ]; then
+      waited=0
+      while [ ! -S "$socket" ] && [ "$waited" -lt "$timeout" ]; do
+        sleep 1
+        waited=$((waited + 1))
+      done
+      [ -S "$socket" ] || exit 0
+    fi
+    load_x11_resources &
+    WAYLAND_DISPLAY="$EXO_WAYLAND_DISPLAY" DISPLAY="$X11_DISPLAY_PICKED" \
+      exec xwayland-satellite "$X11_DISPLAY_PICKED"
+  ) >>"$xw_log" 2>&1 &
+  XW_PID="$!"
+}
+
+stop_x11_bridge() {
+  if [ -n "$XW_PID" ]; then
+    kill "$XW_PID" 2>/dev/null || true
+    wait "$XW_PID" 2>/dev/null || true
+    XW_PID=""
+  fi
+}
+
+# Ash diagnostics go to ash.log (previous run kept as .1); without them a
+# failed session leaves no trace on the machine.
+CROS_LOG=""
+CROS_LOG_MAX_BYTES="${CROS_LOG_MAX_BYTES:-67108864}"
+if [ -n "$CROS_LOG_DIR" ]; then
+  CROS_LOG="$CROS_LOG_DIR/ash.log"
+  if [ -f "$CROS_LOG" ]; then
+    mv -f "$CROS_LOG" "$CROS_LOG.1" 2>/dev/null || CROS_LOG=""
+  fi
+fi
+
+run_chrome() {
+  if [ -n "$CROS_LOG" ]; then
+    if [ -f "$CROS_LOG" ]; then
+      size=$(wc -c <"$CROS_LOG" 2>/dev/null | tr -d '[:space:]')
+      case "$size" in '' | *[!0-9]*) size=0 ;; esac
+      if [ "$size" -ge "$CROS_LOG_MAX_BYTES" ]; then
+        mv -f "$CROS_LOG" "$CROS_LOG.1" 2>/dev/null || true
+      fi
+    fi
+    printf '=== Cros desktop starting %s ===\n' "$(date -Is 2>/dev/null || date)" \
+      >>"$CROS_LOG" 2>/dev/null || true
+    "$SHELL_BIN" "$@" >>"$CROS_LOG" 2>&1
+    CHROME_STATUS="$?"
+  else
+    "$SHELL_BIN" "$@"
+    CHROME_STATUS="$?"
+  fi
+}
+
+FAST_RESTARTS=0
+while :; do
+  START_TIME=$(date +%s)
+  start_x11_bridge
+  run_chrome "$@"
+  STATUS="$CHROME_STATUS"
+  stop_x11_bridge
+  END_TIME=$(date +%s)
+  RUNTIME=$((END_TIME - START_TIME))
+
+  if [ "${CROS_SESSION_ON_EXIT:-restart}" = "exit" ]; then
+    exit "$STATUS"
+  fi
+
+  # An abort (SIGABRT from a failed CHECK) counts however long teardown
+  # took, or a crash loop would look like healthy long sessions.
+  if [ "$RUNTIME" -lt "${CROS_FAST_RESTART_WINDOW:-60}" ] || [ "$STATUS" -eq 134 ]; then
+    FAST_RESTARTS=$((FAST_RESTARTS + 1))
+  else
+    FAST_RESTARTS=0
+  fi
+
+  if [ "$FAST_RESTARTS" -ge "${CROS_MAX_FAST_RESTARTS:-5}" ]; then
+    echo "cros-session: desktop exited $FAST_RESTARTS times quickly; giving up." >&2
+    exit "$STATUS"
+  fi
+
+  sleep "${CROS_RESTART_DELAY:-1}"
+done

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Cros Browser
+GenericName=Web Browser
+Comment=Open web pages in the built-in browser
+Exec=cros-open-url %U
+Icon=web-browser
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;application/xhtml+xml;
+Terminal=false
+StartupNotify=false

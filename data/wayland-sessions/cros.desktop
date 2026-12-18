@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Cros
+Comment=Cros desktop session (Ash compositor on DRM)
+Exec=/usr/bin/cros-session
+TryExec=cros-session
+Type=Application
+DesktopNames=Cros

@@ -1,0 +1,53 @@
+#!/bin/sh
+# Opens web pages in the Cros browser: Ash opens them through org.cros.Browser
+# on the desktop's session bus. Only programs of the signed-in person can
+# reach that bus.
+#
+# Usage: cros-open-url URL-OR-FILE...
+set -eu
+
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+environment="$runtime/cros/app-environment"
+
+# The desktop's bus, which is not the user's service-manager bus. The
+# desktop writes it down for programs started outside it; one started
+# inside it already has it.
+if [ -r "$environment" ]; then
+  bus=$(sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' "$environment" | head -n 1)
+  if [ -n "$bus" ]; then
+    DBUS_SESSION_BUS_ADDRESS="$bus"
+    export DBUS_SESSION_BUS_ADDRESS
+  fi
+fi
+
+if [ "$#" -eq 0 ]; then
+  printf 'usage: cros-open-url URL-OR-FILE...\n' >&2
+  exit 2
+fi
+
+# A file name as the path of a file URL: %, # and ? would otherwise be read
+# as an escape, a fragment and a query.
+file_url() {
+  printf 'file://%s' "$(printf '%s' "$1" | sed -e 's/%/%25/g' -e 's/#/%23/g' -e 's/?/%3F/g')"
+}
+
+status=0
+for arg in "$@"; do
+  case "$arg" in
+    *://*) url="$arg" ;;
+    /*) url=$(file_url "$arg") ;;
+    *)
+      if [ ! -e "$arg" ] && printf '%s' "$arg" | grep -Eq '^[A-Za-z][A-Za-z0-9+.-]*:'; then
+        # mailto: and the like: a link this does not open, rather than a
+        # file of that name.
+        printf 'cros-open-url: %s is not a web page or a file\n' "$arg" >&2
+        status=1
+        continue
+      fi
+      url=$(file_url "$(pwd)/$arg")
+      ;;
+  esac
+  dbus-send --session --type=method_call --dest=org.cros.Browser \
+    /org/cros/Browser org.cros.Browser.OpenURL "string:$url" || status=1
+done
+exit "$status"

@@ -1,0 +1,6 @@
+# Cros session defaults, read before the shared list in a Cros session
+# (XDG_CURRENT_DESKTOP=Cros). Folders open in Cros Files; links and files
+# open in the distro default app, whatever xdg-open picks. A default you
+# choose yourself, in ~/.config/mimeapps.list, wins over this.
+[Default Applications]
+inode/directory=cros-files.desktop

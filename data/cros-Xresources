@@ -1,0 +1,16 @@
+! Cros defaults for X11 applications. ~/.Xresources is merged after this
+! file, so anything set there wins.
+
+Xft.antialias: true
+Xft.hinting: true
+Xft.hintstyle: hintslight
+Xft.rgba: none
+
+! XTerm and UXTerm (both draw through the VT100 widget): a readable outline
+! font, room around the text, no scrollbar, and the colours of a dark
+! terminal rather than black on white.
+*VT100*faceName: Monospace
+*VT100*faceSize: 11
+*VT100*internalBorder: 12
+*VT100*scrollBar: false
+*VT100*saveLines: 10000

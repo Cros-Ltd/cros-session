@@ -1,0 +1,55 @@
+#!/bin/sh
+# Opens folders in Cros Files: Ash shows them through
+# org.freedesktop.FileManager1 on the desktop's session bus, the same call
+# an application's "Show in folder" makes.
+#
+# Usage: cros-open-folder [PATH-OR-FILE-URI...]   (none: your home folder)
+set -eu
+
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+environment="$runtime/cros/app-environment"
+
+# The desktop's bus, which is not the user's service-manager bus. The
+# desktop writes it down for programs started outside it; one started
+# inside it already has it.
+if [ -r "$environment" ]; then
+  bus=$(sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' "$environment" | head -n 1)
+  if [ -n "$bus" ]; then
+    DBUS_SESSION_BUS_ADDRESS="$bus"
+    export DBUS_SESSION_BUS_ADDRESS
+  fi
+fi
+
+[ "$#" -gt 0 ] || set -- "$HOME"
+
+count=0
+for arg in "$@"; do
+  case "$arg" in
+    file://*) ;;
+    /*) ;;
+    *://*)
+      printf 'cros-open-folder: %s is not a local folder\n' "$arg" >&2
+      exit 1
+      ;;
+    *) arg="$(pwd)/$arg" ;;
+  esac
+  set -- "$@" "$arg"
+  count=$((count + 1))
+done
+# The arguments are now the originals followed by the resolved ones; keep
+# only the resolved.
+shift "$count"
+
+items=""
+for arg in "$@"; do
+  esc=$(printf '%s' "$arg" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+  if [ -z "$items" ]; then
+    items="\"$esc\""
+  else
+    items="$items,\"$esc\""
+  fi
+done
+
+exec dbus-send --session --type=method_call \
+  --dest=org.freedesktop.FileManager1 /org/freedesktop/FileManager1 \
+  org.freedesktop.FileManager1.ShowFolders "array:string:$items" "string:"

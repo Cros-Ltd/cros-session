@@ -1,0 +1,192 @@
+#!/bin/sh
+# cros-shell: launch the Cros chrome binary as the Ash desktop shell.
+#
+# Thin launcher: resolves CROS_* settings (environment wins, then the user
+# config dir, then the system features file), builds the chrome command
+# line and execs it. The full session wrapper is cros-session(1).
+#
+# Environment (all optional, defaults in parentheses):
+#   CROS_CHROME (/usr/lib/cros-shell/chrome)
+#   CROS_OZONE_PLATFORM (drm; "auto" = wayland when WAYLAND_DISPLAY exists)
+#   CROS_SHELL_ONLY (1): pass --ash-shell-only, no built-in browser window
+#   CROS_ENABLE_LOCAL_ACCOUNTS (1), CROS_DISABLE_ARC_FEATURES (1),
+#   CROS_USE_FLOSS_STUBS (1), CROS_LOGIN_MANAGER (1), CROS_DISABLE_SYNC (1)
+#   CROS_USER_DATA_DIR ($XDG_DATA_HOME/cros/cros-shell)
+#   CROS_DISABLE_SANDBOX (0), CROS_EXPOSE_SYSTEM_VOLUMES (0)
+#   CROS_SOFTWARE_RENDERING (0; cros-session sets it from the GPU preflight)
+#   CROS_ASH_HOST_WINDOW_BOUNDS, CROS_DEFAULT_WALLPAPER,
+#   CROS_ENABLE_FEATURES, CROS_DISABLE_FEATURES, CROS_CHROME_EXTRA_FLAGS
+#   CROS_FEATURES_CONF (/etc/cros/features.conf),
+#   CROS_USER_CONF_DIR ($XDG_CONFIG_HOME/cros)
+#   CROS_SHELL_DRY_RUN (0): print chrome_command=... instead of exec.
+set -u
+
+CHROME="${CROS_CHROME:-/usr/lib/cros-shell/chrome}"
+FEATURES_CONF="${CROS_FEATURES_CONF:-/etc/cros/features.conf}"
+USER_CONF_DIR="${CROS_USER_CONF_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/cros}"
+
+# Read KEY=VALUE lines from a conf file; only CROS_* names, and only when
+# the variable is not already set (environment always wins).
+cros_apply_conf() {
+  [ -r "$1" ] || return 0
+  key=""; value=""
+  while IFS='=' read -r key value || [ -n "$key" ]; do
+    case "$key" in
+      CROS_*) ;;
+      *) continue ;;
+    esac
+    case "$key" in *[!A-Za-z0-9_]* | "") continue ;; esac
+    case "$value" in
+      '"'*'"') value=$(printf '%s' "$value" | sed 's/^"//; s/"$//') ;;
+    esac
+    case "$value" in
+      "'"*)
+        case "$value" in
+          *"'") value=$(printf '%s' "$value" | sed "s/^'//; s/'\$//") ;;
+        esac
+        ;;
+    esac
+    if eval "[ -n \"\${$key+x}\" ]"; then
+      continue
+    fi
+    eval "$key=\"\$value\""
+    eval "export $key"
+  done <"$1"
+  return 0
+}
+
+# User dir first: each layer only fills unset variables, so the first layer
+# read wins: environment > user conf > system features file.
+if [ -d "$USER_CONF_DIR" ]; then
+  for conf in "$USER_CONF_DIR"/*.conf; do
+    [ -e "$conf" ] || continue
+    cros_apply_conf "$conf"
+  done
+fi
+cros_apply_conf "$FEATURES_CONF"
+
+if [ "$(id -u)" -eq 0 ]; then
+  echo "cros-shell: refusing to run the desktop as root." >&2
+  exit 1
+fi
+
+# The standalone Ash build forces SysInfo::IsRunningOnChromeOS(), which makes
+# base::GetHomeDir() return "/" and crashpad fail under a read-only "/.config";
+# pin the config dir to the real home (harmless when already set).
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}"
+export XDG_CONFIG_HOME
+
+CROS_OZONE_PLATFORM="${CROS_OZONE_PLATFORM:-drm}"
+if [ "$CROS_OZONE_PLATFORM" = "auto" ]; then
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    CROS_OZONE_PLATFORM="wayland"
+  else
+    CROS_OZONE_PLATFORM="drm"
+  fi
+fi
+
+USER_DATA_DIR="${CROS_USER_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/cros/cros-shell}"
+if [ "${CROS_SHELL_DRY_RUN:-0}" != "1" ]; then
+  if ! mkdir -p "$USER_DATA_DIR" 2>/dev/null; then
+    echo "cros-shell: cannot create $USER_DATA_DIR" >&2
+    exit 1
+  fi
+fi
+
+CHROME_SANDBOX="${CROS_CHROME_SANDBOX:-$(dirname -- "$CHROME")/chrome-sandbox}"
+if [ "${CROS_DISABLE_SANDBOX:-0}" != "1" ] && [ -x "$CHROME_SANDBOX" ] \
+    && [ -z "${CHROME_DEVEL_SANDBOX:-}" ]; then
+  CHROME_DEVEL_SANDBOX="$CHROME_SANDBOX"
+  export CHROME_DEVEL_SANDBOX
+fi
+
+EXO_WAYLAND_DISPLAY="${EXO_WAYLAND_DISPLAY:-exo-wayland-0}"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+set -- \
+  "--ozone-platform=$CROS_OZONE_PLATFORM" \
+  "--user-data-dir=$USER_DATA_DIR" \
+  --enable-logging=stderr "$@"
+if [ "${CROS_LOGIN_MANAGER:-1}" = "1" ]; then
+  set -- --login-manager "$@"
+fi
+
+if [ "${CROS_DISABLE_SYNC:-1}" = "1" ]; then
+  set -- --disable-sync "$@"
+fi
+
+# exo, the Wayland server Ash runs for native apps. Both switch spellings
+# are passed; chrome ignores an unknown switch.
+set -- \
+  --enable-wayland-server --ash-enable-wayland-server \
+  "--wayland-server-socket=$RUNTIME_DIR/$EXO_WAYLAND_DISPLAY" "$@"
+
+if [ "${CROS_ENABLE_LOCAL_ACCOUNTS:-1}" = "1" ]; then
+  set -- --cros-enable-local-accounts --disable-first-run-ui "$@"
+  if [ "${CROS_SHELL_DRY_RUN:-0}" != "1" ]; then
+    for d in Desktop Documents Downloads Music Pictures Videos; do
+      mkdir -p "$HOME/$d" 2>/dev/null || true
+    done
+  fi
+fi
+
+if [ "${CROS_DISABLE_ARC_FEATURES:-1}" = "1" ]; then
+  set -- --cros-disable-arc-features "$@"
+fi
+
+if [ "${CROS_USE_FLOSS_STUBS:-1}" = "1" ]; then
+  set -- --cros-use-floss-stubs "$@"
+fi
+
+if [ "${CROS_SHELL_ONLY:-1}" = "1" ]; then
+  set -- --ash-shell-only "$@"
+fi
+
+if [ -n "${CROS_ASH_HOST_WINDOW_BOUNDS:-}" ]; then
+  set -- "--ash-host-window-bounds=$CROS_ASH_HOST_WINDOW_BOUNDS" "$@"
+fi
+
+if [ "${CROS_SOFTWARE_RENDERING:-0}" = "1" ]; then
+  set -- --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader "$@"
+fi
+
+if [ "${CROS_DISABLE_SANDBOX:-0}" = "1" ]; then
+  set -- --no-sandbox --disable-gpu-sandbox "$@"
+fi
+
+if [ "${CROS_EXPOSE_SYSTEM_VOLUMES:-0}" = "1" ]; then
+  set -- --cros-expose-system-volumes "$@"
+fi
+
+if [ -n "${CROS_DEFAULT_WALLPAPER:-}" ]; then
+  if [ -r "$CROS_DEFAULT_WALLPAPER" ]; then
+    set -- "--default-wallpaper-large=$CROS_DEFAULT_WALLPAPER" \
+      "--default-wallpaper-small=$CROS_DEFAULT_WALLPAPER" "$@"
+  else
+    echo "cros-shell: wallpaper not readable, keeping default." >&2
+  fi
+fi
+
+ENABLED="AudioFocusEnforcement"
+if [ -n "${CROS_ENABLE_FEATURES:-}" ]; then
+  ENABLED="$ENABLED,$CROS_ENABLE_FEATURES"
+fi
+set -- "--enable-features=$ENABLED" "$@"
+if [ -n "${CROS_DISABLE_FEATURES:-}" ]; then
+  set -- "--disable-features=$CROS_DISABLE_FEATURES" "$@"
+fi
+
+if [ -n "${CROS_CHROME_EXTRA_FLAGS:-}" ]; then
+  # shellcheck disable=SC2086
+  set -- $CROS_CHROME_EXTRA_FLAGS "$@"
+fi
+
+if [ "${CROS_SHELL_DRY_RUN:-0}" = "1" ]; then
+  printf 'chrome=%s\n' "$CHROME"
+  printf 'chrome_command='
+  printf '<%s> ' "$CHROME" "$@"
+  printf '\n'
+  exit 0
+fi
+
+exec "$CHROME" "$@"
