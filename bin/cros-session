@@ -30,6 +30,8 @@ export EXO_WAYLAND_DISPLAY
 
 CREATED_RUNTIME_DIR=""
 HELPER_PID=""
+POLKIT_PID=""
+PORTAL_PID=""
 XW_PID=""
 CHROME_STATUS=0
 
@@ -39,6 +41,16 @@ cleanup() {
     kill "$XW_PID" 2>/dev/null || true
     wait "$XW_PID" 2>/dev/null || true
     XW_PID=""
+  fi
+  if [ -n "$PORTAL_PID" ]; then
+    kill "$PORTAL_PID" 2>/dev/null || true
+    wait "$PORTAL_PID" 2>/dev/null || true
+    PORTAL_PID=""
+  fi
+  if [ -n "$POLKIT_PID" ]; then
+    kill "$POLKIT_PID" 2>/dev/null || true
+    wait "$POLKIT_PID" 2>/dev/null || true
+    POLKIT_PID=""
   fi
   if [ -n "$HELPER_PID" ]; then
     kill "$HELPER_PID" 2>/dev/null || true
@@ -343,6 +355,80 @@ start_helpers() {
   HELPERS_STATE="started"
 }
 
+# Polkit agent: Ash itself answers auth requests (built-in agent), so by
+# default nothing starts here. With CROS_ASH_POLKIT_AGENT=0 (a chrome
+# without the agent) the session falls back to a desktop agent when one
+# is installed, and boots without any agent otherwise.
+POLKIT_AGENT_BIN=""
+POLKIT_STATE="disabled"
+
+decide_polkit() {
+  want="${CROS_POLKIT_AGENT:-auto}"
+  if [ "$want" = "0" ]; then
+    POLKIT_STATE="disabled"; return 0
+  fi
+  if [ "$want" != "auto" ]; then
+    if command -v "$want" >/dev/null 2>&1; then
+      POLKIT_AGENT_BIN="$want"; POLKIT_STATE="$want"
+    else
+      POLKIT_STATE="missing"
+    fi
+    return 0
+  fi
+  if [ "${CROS_ASH_POLKIT_AGENT:-1}" != "0" ]; then
+    POLKIT_STATE="ash"; return 0
+  fi
+  for cand in polkit-kde-agent lxqt-policykit-agent lxqt-policykit \
+      polkit-gnome-authentication-agent-1 polkit-mate-authentication-agent-1; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      POLKIT_AGENT_BIN="$cand"; POLKIT_STATE="$cand"; return 0
+    fi
+  done
+  POLKIT_STATE="none"
+}
+
+start_polkit() {
+  decide_polkit
+  if [ -z "$POLKIT_AGENT_BIN" ]; then
+    return 0
+  fi
+  if [ -n "$CROS_LOG_DIR" ]; then
+    "$POLKIT_AGENT_BIN" >>"$CROS_LOG_DIR/polkit-agent.log" 2>&1 &
+  else
+    "$POLKIT_AGENT_BIN" >/dev/null 2>&1 &
+  fi
+  POLKIT_PID="$!"
+}
+
+# Desktop portal: started with the session environment so it picks up this
+# session's portals.conf (XDG_CURRENT_DESKTOP=Cros via XDG_CONFIG_DIRS).
+PORTAL_STATE="disabled"
+
+decide_portal() {
+  if [ "${CROS_PORTAL:-auto}" = "0" ]; then
+    PORTAL_STATE="disabled"; return 0
+  fi
+  if command -v xdg-desktop-portal >/dev/null 2>&1; then
+    PORTAL_STATE="ready"
+  else
+    PORTAL_STATE="missing"
+  fi
+}
+
+start_portal() {
+  decide_portal
+  if [ "$PORTAL_STATE" != "ready" ]; then
+    return 0
+  fi
+  if [ -n "$CROS_LOG_DIR" ]; then
+    xdg-desktop-portal >>"$CROS_LOG_DIR/xdg-desktop-portal.log" 2>&1 &
+  else
+    xdg-desktop-portal >/dev/null 2>&1 &
+  fi
+  PORTAL_PID="$!"
+  PORTAL_STATE="started"
+}
+
 if command -v dbus-update-activation-environment >/dev/null 2>&1; then
   dbus-update-activation-environment \
     XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
@@ -378,6 +464,14 @@ if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
   printf 'gtk_theme=%s\n' "${GTK_NAME:-none}"
   printf 'icon_theme=%s\n' "${ICON_NAME:-none}"
   printf 'qt_platformtheme=%s\n' "${QT_QPA_PLATFORMTHEME:-none}"
+  decide_polkit
+  decide_portal
+  printf 'polkit_agent=%s\n' "$POLKIT_STATE"
+  if [ "$PORTAL_STATE" = "ready" ]; then
+    printf 'portal=would-start\n'
+  else
+    printf 'portal=%s\n' "$PORTAL_STATE"
+  fi
   printf 'xdg_data_dirs=%s\n' "$XDG_DATA_DIRS"
   printf 'xdg_config_dirs=%s\n' "$XDG_CONFIG_DIRS"
   printf 'launch_command=%s' "$SHELL_BIN"
@@ -389,6 +483,8 @@ if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
 fi
 
 start_helpers
+start_polkit
+start_portal
 
 # X11 application defaults (xrdb merges the session file first so the
 # user's own ~/.Xresources wins). Runs after the X socket shows up.
