@@ -51,6 +51,19 @@ install_data('data/applications/cros-browser.desktop',
 install_data('data/cros-Xresources',
   install_dir: datadir / 'cros')
 
+install_data('services/systemd/cros-session.target',
+  install_dir: prefix / 'lib' / 'systemd' / 'user')
+install_data('services/dinit/cros-session',
+  install_dir: datadir / 'cros' / 'services' / 'dinit')
+install_data('services/runit/cros-session/run',
+  install_dir: datadir / 'cros' / 'services' / 'runit' / 'cros-session',
+  install_mode: 'rwxr-xr-x')
+install_data('README.md',
+  'docs/services.md',
+  'docs/environment.md',
+  'docs/session-checks.md',
+  install_dir: datadir / 'doc' / 'cros-session')
+
 sh = find_program('sh')
 test('test_session', sh,
   args: [meson.current_source_dir() / 'tests' / 'test_session.sh'],

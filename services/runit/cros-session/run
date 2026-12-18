@@ -1,0 +1,7 @@
+#!/bin/sh
+# runit user service: Cros session (example).
+#
+# Display-manager logins (wayland-sessions/cros.desktop, e.g. tuigreet on
+# Void) need no service. For runsvdir-managed user services, link this
+# directory into ~/service; it must run as the seat user, never as root.
+exec /usr/bin/cros-session

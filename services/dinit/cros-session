@@ -1,0 +1,7 @@
+# Cros session (dinit user service example).
+#
+# Display-manager logins (wayland-sessions/cros.desktop) need no service:
+# copy this only for setups that start the session from the user service
+# manager itself (e.g. ~/.config/dinit.d on turnstile systems).
+type = scripted
+command = /usr/bin/cros-session

@@ -1,0 +1,12 @@
+# Cros session anchor (user manager).
+#
+# Distros that supervise the Cros helpers under a user service manager
+# attach their units to this target and set CROS_HELPERS_MANAGED=1 (see
+# /etc/cros/features.conf) so cros-session does not start them again as
+# plain children. Without supervised helpers this target stays idle and
+# the session works the same.
+#
+# The session itself is started by the display manager from
+# /usr/share/wayland-sessions/cros.desktop, not through this target.
+[Unit]
+Description=Cros session
