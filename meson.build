@@ -30,12 +30,11 @@ prefix = get_option('prefix')
 
 install_data('data/wayland-sessions/cros.desktop',
   install_dir: datadir / 'wayland-sessions')
-install_data('data/cros.portal',
-  install_dir: datadir / 'xdg-desktop-portal' / 'portals')
+# Only the session overlay copy: the live portals.conf (XDG_CONFIG_DIRS).
+# The backend's .portal file and the datadir copies belong to cros-helpers'
+# portal install (same paths, backend-owned content).
 install_data('data/xdg/xdg-desktop-portal/cros-portals.conf',
   install_dir: datadir / 'cros' / 'xdg' / 'xdg-desktop-portal')
-install_data('data/xdg/xdg-desktop-portal/cros-portals.conf',
-  install_dir: datadir / 'xdg-desktop-portal')
 install_data('data/xdg/cros-mimeapps.list',
   install_dir: datadir / 'cros' / 'xdg')
 install_data('data/features.conf',

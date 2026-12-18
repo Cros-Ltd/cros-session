@@ -176,13 +176,31 @@ if not isinstance(types, dict):
     types = {}
 types.setdefault(account, 0)
 state["UserType"] = types
+# Local users are unmanaged. The direct-login path creates the profile
+# synchronously (force_immediate_policy_load), and a user whose
+# ProfileRequiresPolicy is still unknown then trips the
+# Exiting-non-stub-session guard and is signed out, so the seed records
+# the known answer. Additive only: an existing marking is never changed.
+known = state.get("KnownUsers")
+if not isinstance(known, list):
+    known = []
+entry = None
+for item in known:
+    if isinstance(item, dict) and item.get("email") == account:
+        entry = item
+        break
+if entry is None:
+    entry = {"email": account}
+    known.append(entry)
+entry.setdefault("profile_requires_policy", False)
+state["KnownUsers"] = known
 with open(path, "w", encoding="utf-8") as handle:
     json.dump(state, handle)
 EOF
   elif [ ! -e "$1/Local State" ]; then
     esc=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
-    printf '{"OobeComplete":true,"LoggedInUsers":["%s"],"UserType":{"%s":0}}\n' \
-      "$esc" "$esc" >"$1/Local State" 2>/dev/null || \
+    printf '{"OobeComplete":true,"LoggedInUsers":["%s"],"UserType":{"%s":0},"KnownUsers":[{"email":"%s","profile_requires_policy":false}]}\n' \
+      "$esc" "$esc" "$esc" >"$1/Local State" 2>/dev/null || \
       echo "cros-session: cannot write $1/Local State." >&2
   elif grep -q '"OobeComplete"[[:space:]]*:[[:space:]]*true' "$1/Local State" \
       2>/dev/null && grep -qF "$2" "$1/Local State" 2>/dev/null; then
@@ -523,12 +541,28 @@ start_polkit() {
 # Desktop portal: started with the session environment so it picks up this
 # session's portals.conf (XDG_CURRENT_DESKTOP=Cros via XDG_CONFIG_DIRS).
 PORTAL_STATE="disabled"
+PORTAL_BIN=""
 
 decide_portal() {
   if [ "${CROS_PORTAL:-auto}" = "0" ]; then
     PORTAL_STATE="disabled"; return 0
   fi
-  if command -v xdg-desktop-portal >/dev/null 2>&1; then
+  PORTAL_BIN="${CROS_PORTAL_BIN:-}"
+  if [ -n "$PORTAL_BIN" ]; then
+    case "$PORTAL_BIN" in
+      */*) [ -x "$PORTAL_BIN" ] || PORTAL_BIN="" ;;
+      *) command -v "$PORTAL_BIN" >/dev/null 2>&1 || PORTAL_BIN="" ;;
+    esac
+  fi
+  if [ -z "$PORTAL_BIN" ]; then
+    if command -v xdg-desktop-portal >/dev/null 2>&1; then
+      PORTAL_BIN="xdg-desktop-portal"
+    elif [ -x /usr/libexec/xdg-desktop-portal ]; then
+      # Some distros (Void) ship only the libexec binary, no PATH wrapper.
+      PORTAL_BIN="/usr/libexec/xdg-desktop-portal"
+    fi
+  fi
+  if [ -n "$PORTAL_BIN" ]; then
     PORTAL_STATE="ready"
   else
     PORTAL_STATE="missing"
@@ -541,9 +575,9 @@ start_portal() {
     return 0
   fi
   if [ -n "$CROS_LOG_DIR" ]; then
-    xdg-desktop-portal >>"$CROS_LOG_DIR/xdg-desktop-portal.log" 2>&1 &
+    "$PORTAL_BIN" >>"$CROS_LOG_DIR/xdg-desktop-portal.log" 2>&1 &
   else
-    xdg-desktop-portal >/dev/null 2>&1 &
+    "$PORTAL_BIN" >/dev/null 2>&1 &
   fi
   PORTAL_PID="$!"
   PORTAL_STATE="started"

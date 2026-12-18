@@ -48,6 +48,7 @@ Precedence: environment > `~/.config/cros/*.conf` > `/etc/cros/features.conf`
 | `CROS_THEME_MODE` | `light` | `light` or `dark` |
 | `CROS_QT_PLATFORMTHEME` | `gtk3` | Qt follows GTK; `kvantum` if configured |
 | `CROS_PORTAL` | `auto` | start `xdg-desktop-portal`; `0` disables |
+| `CROS_PORTAL_BIN` | auto | portal binary (PATH, then `/usr/libexec`) |
 | `CROS_ASH_POLKIT_AGENT` | `1` | Ash answers polkit itself; `0` = external |
 | `CROS_POLKIT_AGENT` | `auto` | name one, or `0` for none |
 | `CROS_DRI_DIR` | `/dev/dri` | render-node preflight dir |

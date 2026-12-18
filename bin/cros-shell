@@ -101,7 +101,6 @@ if [ "${CROS_DISABLE_SANDBOX:-0}" != "1" ] && [ -x "$CHROME_SANDBOX" ] \
 fi
 
 EXO_WAYLAND_DISPLAY="${EXO_WAYLAND_DISPLAY:-exo-wayland-0}"
-RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 set -- \
   "--ozone-platform=$CROS_OZONE_PLATFORM" \
@@ -116,10 +115,12 @@ if [ "${CROS_DISABLE_SYNC:-1}" = "1" ]; then
 fi
 
 # exo, the Wayland server Ash runs for native apps. Both switch spellings
-# are passed; chrome ignores an unknown switch.
+# are passed; chrome ignores an unknown switch. The socket value is a bare
+# name: exo appends it to $XDG_RUNTIME_DIR itself (Server::Open), so an
+# absolute path would double the runtime dir and fail.
 set -- \
   --enable-wayland-server --ash-enable-wayland-server \
-  "--wayland-server-socket=$RUNTIME_DIR/$EXO_WAYLAND_DISPLAY" "$@"
+  "--wayland-server-socket=$EXO_WAYLAND_DISPLAY" "$@"
 
 if [ "${CROS_ENABLE_LOCAL_ACCOUNTS:-1}" = "1" ]; then
   set -- --cros-enable-local-accounts --disable-first-run-ui "$@"

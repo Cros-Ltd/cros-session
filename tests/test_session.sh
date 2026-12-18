@@ -30,9 +30,10 @@ new_tmp() {
 }
 
 # PATH with system tools but WITHOUT service managers (for helpers test).
-# Links everything from the system bin dirs except systemctl/dinitctl/sv.
+# Links everything from the system bin dirs except systemctl/dinitctl/sv
+# and any extra basenames passed after the dest dir.
 fake_path_no_managers() {
-  dest="$1"
+  dest="$1"; shift
   mkdir -p "$dest/path"
   for d in /run/current-system/sw/bin /usr/bin /bin; do
     [ -d "$d" ] || continue
@@ -42,6 +43,11 @@ fake_path_no_managers() {
       case "$b" in
         systemctl|dinitctl|sv) continue ;;
       esac
+      skip=0
+      for x in "$@"; do
+        if [ "$b" = "$x" ]; then skip=1; break; fi
+      done
+      [ "$skip" = 1 ] && continue
       [ -e "$dest/path/$b" ] || ln -s "$f" "$dest/path/$b"
     done
   done
@@ -544,6 +550,127 @@ test_oobe_skipped_on_installed_system() {
   rm -rf "$t"
 }
 
+test_exo_socket_name() {
+  t=$(new_tmp exo)
+  live_env "$t"
+  # exo appends --wayland-server-socket to $XDG_RUNTIME_DIR itself
+  # (Server::Open), so the launcher must pass the bare socket name:
+  # an absolute path doubles the runtime dir and the exo server fails.
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--wayland-server-socket=exo-wayland-0"*) : ;;
+    *) not_ok "test_exo_socket_name" "socket not a bare name: $args"; rm -rf "$t"; return ;;
+  esac
+  case "$args" in
+    *"--wayland-server-socket=/"*) not_ok "test_exo_socket_name" "absolute socket path: $args"; rm -rf "$t"; return ;;
+  esac
+  EXO_WAYLAND_DISPLAY="exo-test-1"; export EXO_WAYLAND_DISPLAY
+  rm -f "$t/stub/chrome.env"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--wayland-server-socket=exo-test-1"*) ok "test_exo_socket_name" ;;
+    *) not_ok "test_exo_socket_name" "custom socket not honored: $args" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_policy_seed_declares_unmanaged() {
+  t=$(new_tmp policyseed)
+  live_env "$t"
+  account="$(id -un)@local.cros"
+  # The direct-login path creates the profile synchronously
+  # (force_immediate_policy_load), so a user whose ProfileRequiresPolicy is
+  # still unknown trips the Exiting-non-stub-session guard and is signed out.
+  # Local users are unmanaged: the seed must record that in KnownUsers.
+  mkdir -p "$t/data"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  state=$(cat "$t/data/Local State" 2>/dev/null)
+  case "$state" in
+    *'"profile_requires_policy": false'* | *'"profile_requires_policy":false'*) : ;;
+    *) not_ok "test_policy_seed_declares_unmanaged" "policy-free not seeded: $state"; rm -rf "$t"; return ;;
+  esac
+  case "$state" in
+    *'"email": "'$account'"'* | *'"email":"'$account'"'*) : ;;
+    *) not_ok "test_policy_seed_declares_unmanaged" "KnownUsers entry not seeded for $account"; rm -rf "$t"; return ;;
+  esac
+  # A KnownUsers entry without the key gains it (additive only).
+  mkdir -p "$t/data-nokey"
+  printf '{"KnownUsers":[{"email":"%s"}]}' "$account" >"$t/data-nokey/Local State"
+  CROS_USER_DATA_DIR="$t/data-nokey"; export CROS_USER_DATA_DIR
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  state=$(cat "$t/data-nokey/Local State" 2>/dev/null)
+  case "$state" in
+    *'"profile_requires_policy": false'* | *'"profile_requires_policy":false'*) : ;;
+    *) not_ok "test_policy_seed_declares_unmanaged" "key not added to existing entry: $state"; rm -rf "$t"; return ;;
+  esac
+  emails=$(printf '%s' "$state" | grep -o '"email"' | wc -l)
+  if [ "$emails" != "1" ]; then
+    not_ok "test_policy_seed_declares_unmanaged" "KnownUsers entry duplicated: $state"
+    rm -rf "$t"; return
+  fi
+  # A pre-existing marking is never overridden.
+  mkdir -p "$t/data-managed"
+  printf '{"KnownUsers":[{"email":"%s","profile_requires_policy":true}]}' "$account" \
+    >"$t/data-managed/Local State"
+  CROS_USER_DATA_DIR="$t/data-managed"; export CROS_USER_DATA_DIR
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  state=$(cat "$t/data-managed/Local State" 2>/dev/null)
+  case "$state" in
+    *'"profile_requires_policy": true'* | *'"profile_requires_policy":true'*) ok "test_policy_seed_declares_unmanaged" ;;
+    *) not_ok "test_policy_seed_declares_unmanaged" "managed marking overridden: $state" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_portal_bin_override() {
+  t=$(new_tmp portalbin)
+  live_env "$t"
+  syspath=$(fake_path_no_managers "$t" "xdg-desktop-portal")
+  stub_recorder "$t/stub" "my-portal"
+  PATH="$t/stub:$syspath"; export PATH
+  CROS_PORTAL="auto"; export CROS_PORTAL
+  CROS_PORTAL_BIN="$t/stub/my-portal"; export CROS_PORTAL_BIN
+  # No xdg-desktop-portal on PATH (some distros only ship the libexec
+  # binary): the explicit override must still start the portal.
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_portal_bin_override" "session exited nonzero"
+    PATH="$SYS_PATH"; export PATH
+    rm -rf "$t"; return
+  fi
+  if wait_for "$t/stub/my-portal.env"; then
+    ok "test_portal_bin_override"
+  else
+    not_ok "test_portal_bin_override" "CROS_PORTAL_BIN never started"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_portal_conf_routes_to_backend() {
+  # The session overlay carries the live portals.conf (XDG_CONFIG_DIRS).
+  # Its routing must match what the cros backend implements (Settings,
+  # Screenshot, ScreenCast, Inhibit, Wallpaper, GlobalShortcuts in
+  # cros-helpers' portal): FileChooser/AppChooser fall through to gtk.
+  conf="$REPO_ROOT/data/xdg/xdg-desktop-portal/cros-portals.conf"
+  for want in "default=cros;gtk" \
+      "org.freedesktop.impl.portal.FileChooser=gtk" \
+      "org.freedesktop.impl.portal.AppChooser=gtk"; do
+    if ! grep -q -F "$want" "$conf" 2>/dev/null; then
+      not_ok "test_portal_conf_routes_to_backend" "missing $want"
+      return
+    fi
+  done
+  if grep -q -F "FileChooser=cros" "$conf" 2>/dev/null; then
+    not_ok "test_portal_conf_routes_to_backend" "FileChooser routed to unimplemented cros backend"
+    return
+  fi
+  ok "test_portal_conf_routes_to_backend"
+}
+
 test_software_fallback
 test_oobe_skipped_on_installed_system
 test_shell_only_flag
@@ -559,6 +686,10 @@ test_flatpak_exports_in_xdg_data_dirs
 test_theme_scoped_to_session
 test_polkit_and_portal_started
 test_ash_polkit_agent_default
+test_exo_socket_name
+test_policy_seed_declares_unmanaged
+test_portal_bin_override
+test_portal_conf_routes_to_backend
 
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
