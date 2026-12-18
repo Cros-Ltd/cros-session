@@ -55,3 +55,36 @@ sh = find_program('sh')
 test('test_session', sh,
   args: [meson.current_source_dir() / 'tests' / 'test_session.sh'],
   timeout: 300)
+
+# Themes: generated at build time from the bundled generators.
+python = find_program('python3')
+build_one = files('themes/build-one.sh')
+install_tree = files('themes/install-tree.sh')
+
+install_data('themes/cros-themes/cros-theme-apply',
+  install_dir: get_option('bindir'),
+  install_mode: 'rwxr-xr-x')
+
+cros_themes = custom_target('cros-themes-data',
+  output: 'cros-themes.stamp',
+  command: [build_one, python,
+    files('themes/cros-themes/gen_cros_themes.py'),
+    '@OUTDIR@' / 'cros-themes-out', '@OUTPUT@'],
+  build_by_default: true)
+meson.add_install_script(install_tree, cros_themes,
+  'cros-themes-out', 'share', datadir)
+
+chromium_src = get_option('chromium-src')
+if chromium_src != ''
+  cros_icons = custom_target('cros-icons-data',
+    output: 'cros-icons.stamp',
+    command: [build_one, python,
+      files('themes/cros-icon-theme/gen_cros_icons.py'),
+      '@OUTDIR@' / 'cros-icons-out', '@OUTPUT@',
+      '--src', chromium_src],
+    build_by_default: true)
+  meson.add_install_script(install_tree, cros_icons,
+    'cros-icons-out', '.', datadir / 'icons')
+else
+  message('chromium-src not set: CrosIcons theme skipped (needs a Chromium tree)')
+endif

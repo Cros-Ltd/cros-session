@@ -1,0 +1,18 @@
+Cros themes — origin and license
+===============================
+
+cros-themes/ (CrosJelly GTK/Qt/Kvantum/KDE themes, cros-theme-apply) and
+cros-icon-theme/ (CrosIcons generator) are imported verbatim from the
+neo-lacros project by Shadichy (BSD-3-Clause, as declared in the
+neo-lacros package metadata):
+
+  https://github.com/neo-lacros/cros-themes
+  https://github.com/neo-lacros/cros-icon-theme
+
+cros-themes/ carries its own LICENSE (BSD-3-Clause, "The ChromiumOS
+Authors"). cros-icon-theme ships no separate license file; the BSD-3
+license comes from its neo-lacros package, same as the other neo-lacros
+sources used by Cros (see the top-level NOTICE for the full record).
+
+Generated output (not committed) is built by meson: GTK/Qt themes need
+only Python 3; icons need a Chromium src tree (meson -Dchromium-src=...).

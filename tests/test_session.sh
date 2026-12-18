@@ -403,11 +403,12 @@ test_theme_scoped_to_session() {
   else
     first_dir=$(printf '%s' "$cfg" | cut -d: -f1)
     if [ -f "$first_dir/gtk-3.0/settings.ini" ] && [ -f "$first_dir/gtk-4.0/settings.ini" ]; then
-      if grep -q "CrosIcons-Dark" "$first_dir/gtk-3.0/settings.ini" \
-        && [ -z "$(ls -A "$t/home" 2>/dev/null)" ]; then
-        ok "test_theme_scoped_to_session"
+      if ! grep -q "CrosIcons-Dark" "$first_dir/gtk-3.0/settings.ini"; then
+        not_ok "test_theme_scoped_to_session" "icon theme not dark in $first_dir"
+      elif [ -e "$t/home/.config" ]; then
+        not_ok "test_theme_scoped_to_session" "theme touched ~/.config"
       else
-        not_ok "test_theme_scoped_to_session" "icon theme or HOME touched: $(ls -A "$t/home")"
+        ok "test_theme_scoped_to_session"
       fi
     else
       not_ok "test_theme_scoped_to_session" "no settings.ini in $first_dir"

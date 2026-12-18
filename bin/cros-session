@@ -147,6 +147,47 @@ if [ -d "$CROS_XDG_RUNTIME_DIR" ]; then
 fi
 export XDG_CONFIG_DIRS
 
+# Theme (session-scoped): the Cros look applies inside this session only.
+# GTK_THEME forces the GTK theme; Qt follows it through the gtk3 platform
+# theme (override with CROS_QT_PLATFORMTHEME, e.g. kvantum when the user
+# has it configured); icon theme and dark preference come from generated
+# settings files in the runtime overlay. Nothing is written to ~/.config.
+CROS_THEME_MODE="${CROS_THEME_MODE:-light}"
+if [ "${CROS_THEME:-1}" = "1" ]; then
+  case "$CROS_THEME_MODE" in
+    dark)
+      GTK_NAME="CrosJelly-Dark"; ICON_NAME="CrosIcons-Dark"; DARK="true"
+      ;;
+    *)
+      GTK_NAME="CrosJelly-Light"; ICON_NAME="CrosIcons"; DARK="false"
+      CROS_THEME_MODE="light"
+      ;;
+  esac
+  GTK_THEME="$GTK_NAME"; export GTK_THEME
+  QT_QPA_PLATFORMTHEME="${CROS_QT_PLATFORMTHEME:-gtk3}"
+  export QT_QPA_PLATFORMTHEME
+  mkdir -p "$CROS_XDG_RUNTIME_DIR/gtk-3.0" "$CROS_XDG_RUNTIME_DIR/gtk-4.0" \
+    2>/dev/null || true
+  for ver in 3.0 4.0; do
+    cat >"$CROS_XDG_RUNTIME_DIR/gtk-$ver/settings.ini" <<EOF
+[Settings]
+gtk-theme-name=$GTK_NAME
+gtk-icon-theme-name=$ICON_NAME
+gtk-application-prefer-dark-theme=$DARK
+gtk-decoration-layout=:minimize,maximize,close
+EOF
+  done
+  cat >"$CROS_XDG_RUNTIME_DIR/kdeglobals" <<EOF
+[Icons]
+Theme=$ICON_NAME
+EOF
+  XDG_CONFIG_DIRS=$(cros_list_prepend "$XDG_CONFIG_DIRS" "$CROS_XDG_RUNTIME_DIR")
+  export XDG_CONFIG_DIRS
+  CROS_THEME_STATE="$CROS_THEME_MODE"
+else
+  CROS_THEME_STATE="disabled"
+fi
+
 CROS_OZONE_PLATFORM="${CROS_OZONE_PLATFORM:-drm}"
 if [ "$CROS_OZONE_PLATFORM" = "auto" ]; then
   if [ -n "${WAYLAND_DISPLAY:-}" ]; then
@@ -306,6 +347,7 @@ if command -v dbus-update-activation-environment >/dev/null 2>&1; then
   dbus-update-activation-environment \
     XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
     EXO_WAYLAND_DISPLAY XDG_DATA_DIRS XDG_CONFIG_DIRS \
+    GTK_THEME QT_QPA_PLATFORMTHEME \
     WAYLAND_DISPLAY DISPLAY 2>/dev/null || true
 fi
 
@@ -332,6 +374,10 @@ if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
   else
     printf 'xwayland=missing\nx11_display=none\n'
   fi
+  printf 'theme=%s\n' "$CROS_THEME_STATE"
+  printf 'gtk_theme=%s\n' "${GTK_NAME:-none}"
+  printf 'icon_theme=%s\n' "${ICON_NAME:-none}"
+  printf 'qt_platformtheme=%s\n' "${QT_QPA_PLATFORMTHEME:-none}"
   printf 'xdg_data_dirs=%s\n' "$XDG_DATA_DIRS"
   printf 'xdg_config_dirs=%s\n' "$XDG_CONFIG_DIRS"
   printf 'launch_command=%s' "$SHELL_BIN"

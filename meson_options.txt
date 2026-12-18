@@ -1,0 +1,2 @@
+option('chromium-src', type: 'string', value: '',
+  description: 'Chromium src tree for generating the CrosIcons theme; empty skips icons')
