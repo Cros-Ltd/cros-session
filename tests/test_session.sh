@@ -1,0 +1,484 @@
+#!/bin/sh
+# Tests for cros-session / cros-shell (POSIX sh, TAP output).
+# Usage: sh tests/test_session.sh
+# No bats, no root, no real chrome: stubs in a temp PATH.
+set -u
+
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SESSION_BIN="$REPO_ROOT/bin/cros-session"
+SHELL_BIN="$REPO_ROOT/bin/cros-shell"
+SYS_PATH="$PATH"
+
+PASS=0
+FAIL=0
+N=0
+
+ok() {
+  N=$((N + 1)); PASS=$((PASS + 1))
+  printf 'ok %d - %s\n' "$N" "$1"
+}
+
+not_ok() {
+  N=$((N + 1)); FAIL=$((FAIL + 1))
+  printf 'not ok %d - %s\n' "$N" "$1"
+  [ -n "${2:-}" ] && printf '%s\n' "$2" | sed 's/^/# /'
+}
+
+# new_tmp <name>: prints fresh dir; caller must rm -rf it.
+new_tmp() {
+  mktemp -d "/tmp/cros-session-test-$1.XXXXXX"
+}
+
+# PATH with system tools but WITHOUT service managers (for helpers test).
+# Links everything from the system bin dirs except systemctl/dinitctl/sv.
+fake_path_no_managers() {
+  dest="$1"
+  mkdir -p "$dest/path"
+  for d in /run/current-system/sw/bin /usr/bin /bin; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      [ -e "$f" ] || continue
+      b=$(basename -- "$f")
+      case "$b" in
+        systemctl|dinitctl|sv) continue ;;
+      esac
+      [ -e "$dest/path/$b" ] || ln -s "$f" "$dest/path/$b"
+    done
+  done
+  printf '%s' "$dest/path"
+}
+
+# stub_chrome <dir>: chrome stub recording args + interesting env, exit 0.
+stub_chrome() {
+  cat >"$1/chrome" <<'EOF'
+#!/bin/sh
+out="${CROS_STUB_OUT:?}"
+{
+  printf 'args:'; printf ' <%s>' "$@"; printf '\n'
+  for v in CROS_HOST_APP_X11_DISPLAY DISPLAY WAYLAND_DISPLAY \
+      XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+      GTK_THEME QT_QPA_PLATFORMTHEME XDG_CONFIG_DIRS XDG_DATA_DIRS \
+      DBUS_SESSION_BUS_ADDRESS; do
+    eval "printf '%s=%s\n' \"$v\" \"\${$v-(unset)}\""
+  done
+} >"$out/chrome.env"
+exit 0
+EOF
+  chmod +x "$1/chrome"
+}
+
+# stub_recorder <dir> <name>: stub recording invocation, exit 0.
+stub_recorder() {
+  cat >"$1/$2" <<EOF
+#!/bin/sh
+out="\${CROS_STUB_OUT:?}"
+{
+  printf 'name=$2\n'
+  printf 'args:'; printf ' <%s>' "\$@"; printf '\n'
+  for v in DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS; do
+    eval "printf '%s=%s\n' \"\$v\" \"\${\$v-(unset)}\""
+  done
+} >"\$out/$2.env"
+exit 0
+EOF
+  chmod +x "$1/$2"
+}
+
+# stub_fail <dir> <name>: stub failing the test if ever called.
+stub_fail() {
+  cat >"$1/$2" <<EOF
+#!/bin/sh
+echo "CALLED: $2 \$*" >>"\${CROS_STUB_OUT:?}/$2.called"
+exit 1
+EOF
+  chmod +x "$1/$2"
+}
+
+# base env for live runs: isolation, single-shot, quiet companions.
+live_env() {
+  # $1 = tmp dir
+  unset CROS_SESSION_DRY_RUN CROS_OZONE_PLATFORM CROS_SHELL_ONLY CROS_XWAYLAND
+  unset CROS_ASH_POLKIT_AGENT CROS_THEME_MODE CROS_EXO_SOCKET_TIMEOUT
+  unset CROS_POLKIT_AGENT CROS_X11_DISPLAY XDG_DATA_DIRS WAYLAND_DISPLAY
+  mkdir -p "$1/home" "$1/run" "$1/stub" "$1/x11sock" "$1/x11lock" "$1/log"
+  chmod 700 "$1/run"
+  stub_chrome "$1/stub"
+  CROS_STUB_OUT="$1/stub"
+  export CROS_STUB_OUT
+  HOME="$1/home" XDG_RUNTIME_DIR="$1/run" XDG_CONFIG_HOME="$1/home/.config"
+  XDG_DATA_HOME="$1/home/.local/share" XDG_STATE_HOME="$1/home/.local/state"
+  DBUS_SESSION_BUS_ADDRESS="unix:path=$1/run/bus-fake"
+  CROS_CHROME="$1/stub/chrome" CROS_SHELL_BIN="$SHELL_BIN"
+  CROS_SESSION_ON_EXIT="exit" CROS_HELPERS="0" CROS_PORTAL="0"
+  CROS_THEME="0" CROS_XWAYLAND="0" CROS_LOG_DIR="$1/log"
+  CROS_X11_SOCKET_DIR="$1/x11sock" CROS_X11_LOCK_DIR="$1/x11lock"
+  CROS_DRI_DIR="$1/dri" CROS_SYSFS_DRM="$1/sysdrm"
+  CROS_FEATURES_CONF="$1/features.conf" CROS_USER_CONF_DIR="$1/userconf"
+  CROS_XDG_DIR="$1/xdg" CROS_USER_DATA_DIR="$1/data"
+  export HOME XDG_RUNTIME_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
+  export DBUS_SESSION_BUS_ADDRESS CROS_CHROME CROS_SHELL_BIN
+  export CROS_SESSION_ON_EXIT CROS_HELPERS CROS_PORTAL CROS_THEME
+  export CROS_XWAYLAND CROS_LOG_DIR CROS_X11_SOCKET_DIR CROS_X11_LOCK_DIR
+  export CROS_DRI_DIR CROS_SYSFS_DRM CROS_FEATURES_CONF CROS_USER_CONF_DIR
+  export CROS_XDG_DIR CROS_USER_DATA_DIR
+  mkdir -p "$1/dri" "$1/sysdrm" "$1/userconf" "$1/xdg"
+  PATH="$1/stub:/run/current-system/sw/bin:/usr/bin:/bin"
+  export PATH
+}
+
+wait_for() {
+  # $1 = file, waits up to ~5s
+  i=0
+  while [ ! -e "$1" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1; i=$((i + 1))
+  done
+  [ -e "$1" ]
+}
+
+test_software_fallback() {
+  t=$(new_tmp sw)
+  live_env "$t"
+  # No render node in $CROS_DRI_DIR -> software GL flags reach chrome.
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_software_fallback" "session exited nonzero without GPU"
+    rm -rf "$t"; return
+  fi
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  for want in "--use-gl=angle" "--use-angle=swiftshader" \
+      "--enable-unsafe-swiftshader"; do
+    case "$args" in
+      *"$want"*) : ;;
+      *) not_ok "test_software_fallback" "missing $want: $args"; rm -rf "$t"; return ;;
+    esac
+  done
+  # Usable render node -> no software flags.
+  : >"$t/dri/renderD128"
+  chmod 600 "$t/dri/renderD128"
+  rm -f "$t/stub/chrome.env"
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_software_fallback" "session exited nonzero with GPU"
+    rm -rf "$t"; return
+  fi
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"swiftshader"*) not_ok "test_software_fallback" "swiftshader with GPU: $args" ;;
+    *) ok "test_software_fallback" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_shell_only_flag() {
+  t=$(new_tmp shellonly)
+  live_env "$t"
+  # Default CROS_SHELL_ONLY=1 -> flag present end to end.
+  unset CROS_SHELL_ONLY
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--ash-shell-only"*) : ;;
+    *) not_ok "test_shell_only_flag" "default lacks --ash-shell-only: $args"; rm -rf "$t"; return ;;
+  esac
+  # Explicit 0 -> flag absent.
+  CROS_SHELL_ONLY=0; export CROS_SHELL_ONLY
+  rm -f "$t/stub/chrome.env"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--ash-shell-only"*) not_ok "test_shell_only_flag" "flag present with CROS_SHELL_ONLY=0" ;;
+    *) ok "test_shell_only_flag" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_launcher_flags() {
+  t=$(new_tmp flags)
+  live_env "$t"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  for want in "--login-manager" "--cros-enable-local-accounts" \
+      "--disable-first-run-ui" "--cros-disable-arc-features" \
+      "--cros-use-floss-stubs" "--enable-wayland-server"; do
+    case "$args" in
+      *"$want"*) : ;;
+      *) not_ok "test_launcher_flags" "missing $want: $args"; rm -rf "$t"; return ;;
+    esac
+  done
+  case "$args" in
+    *"--ozone-platform=drm"*) ok "test_launcher_flags" ;;
+    *) not_ok "test_launcher_flags" "ozone default not drm: $args" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_nested_wayland() {
+  t=$(new_tmp nested)
+  live_env "$t"
+  CROS_OZONE_PLATFORM="wayland"; export CROS_OZONE_PLATFORM
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--ozone-platform=wayland"*) ok "test_nested_wayland" ;;
+    *) not_ok "test_nested_wayland" "nested ozone not wayland: $args" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_features_conf() {
+  t=$(new_tmp features)
+  live_env "$t"
+  printf 'CROS_SHELL_ONLY=0\n' >"$t/features.conf"
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  case "$out" in
+    *"shell_only=0"*) : ;;
+    *) not_ok "test_features_conf" "system features.conf ignored: $out"; rm -rf "$t"; return ;;
+  esac
+  # User conf wins over system conf.
+  printf 'CROS_SHELL_ONLY=1\n' >"$t/userconf/session.conf"
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  case "$out" in
+    *"shell_only=1"*) ok "test_features_conf" ;;
+    *) not_ok "test_features_conf" "user conf did not override: $out" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_xwayland_started() {
+  t=$(new_tmp xwayland)
+  live_env "$t"
+  stub_recorder "$t/stub" "xwayland-satellite"
+  CROS_XWAYLAND="auto"; export CROS_XWAYLAND
+  CROS_EXO_SOCKET_TIMEOUT="0"; export CROS_EXO_SOCKET_TIMEOUT
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_xwayland_started" "session exited nonzero"
+    rm -rf "$t"; return
+  fi
+  if ! wait_for "$t/stub/xwayland-satellite.env"; then
+    not_ok "test_xwayland_started" "satellite never started"
+    rm -rf "$t"; return
+  fi
+  sat_disp=$(sed -n 's/^DISPLAY=//p' "$t/stub/xwayland-satellite.env")
+  sat_wl=$(sed -n 's/^WAYLAND_DISPLAY=//p' "$t/stub/xwayland-satellite.env")
+  sat_args=$(sed -n '2p' "$t/stub/xwayland-satellite.env")
+  wait_for "$t/stub/chrome.env" || true
+  app_disp=$(sed -n 's/^CROS_HOST_APP_X11_DISPLAY=//p' "$t/stub/chrome.env")
+  if [ -z "$sat_disp" ] || [ "$sat_disp" = "(unset)" ]; then
+    not_ok "test_xwayland_started" "no DISPLAY for satellite"
+  elif [ "$sat_wl" != "exo-wayland-0" ]; then
+    not_ok "test_xwayland_started" "satellite WAYLAND_DISPLAY=$sat_wl"
+  elif [ "$app_disp" != "$sat_disp" ]; then
+    not_ok "test_xwayland_started" "chrome display $app_disp != $sat_disp"
+  else
+    case "$sat_args" in
+      *"$sat_disp"*) ok "test_xwayland_started" ;;
+      *) not_ok "test_xwayland_started" "satellite args lack display: $sat_args" ;;
+    esac
+  fi
+  rm -rf "$t"
+}
+
+test_xwayland_absent_boots() {
+  t=$(new_tmp noxw)
+  live_env "$t"
+  CROS_XWAYLAND="auto"; export CROS_XWAYLAND
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_xwayland_absent_boots" "session failed without satellite"
+    rm -rf "$t"; return
+  fi
+  wait_for "$t/stub/chrome.env" || true
+  app_disp=$(sed -n 's/^CROS_HOST_APP_X11_DISPLAY=//p' "$t/stub/chrome.env" 2>/dev/null)
+  if [ -z "$app_disp" ] || [ "$app_disp" = "(unset)" ]; then
+    ok "test_xwayland_absent_boots"
+  else
+    not_ok "test_xwayland_absent_boots" "display set without satellite: $app_disp"
+  fi
+  rm -rf "$t"
+}
+
+test_no_weston() {
+  t=$(new_tmp weston)
+  live_env "$t"
+  stub_fail "$t/stub" "weston"
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  CROS_SESSION_DRY_RUN=0; export CROS_SESSION_DRY_RUN
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  if [ -e "$t/stub/weston.called" ]; then
+    not_ok "test_no_weston" "$(cat "$t/stub/weston.called")"
+  else
+    ok "test_no_weston"
+  fi
+  rm -rf "$t"
+}
+
+test_no_systemd_calls() {
+  t=$(new_tmp nosysd)
+  live_env "$t"
+  stub_fail "$t/stub" "systemctl"
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  CROS_SESSION_DRY_RUN=0; export CROS_SESSION_DRY_RUN
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  if [ -e "$t/stub/systemctl.called" ]; then
+    not_ok "test_no_systemd_calls" "$(cat "$t/stub/systemctl.called")"
+    rm -rf "$t"; return
+  fi
+  if grep -rn 'systemctl' "$REPO_ROOT/bin" 2>/dev/null; then
+    not_ok "test_no_systemd_calls" "systemctl referenced in bin/"
+  else
+    ok "test_no_systemd_calls"
+  fi
+  rm -rf "$t"
+}
+
+test_starts_helpers_without_manager() {
+  t=$(new_tmp helpers)
+  live_env "$t"
+  syspath=$(fake_path_no_managers "$t")
+  stub_recorder "$t/stub" "cros-helpers-run"
+  PATH="$t/stub:$syspath"; export PATH
+  CROS_HELPERS="auto"; export CROS_HELPERS
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_starts_helpers_without_manager" "session exited nonzero"
+    PATH="$SYS_PATH"; export PATH
+    rm -rf "$t"; return
+  fi
+  if wait_for "$t/stub/cros-helpers-run.env"; then
+    ok "test_starts_helpers_without_manager"
+  else
+    not_ok "test_starts_helpers_without_manager" "cros-helpers-run never started"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_flatpak_exports_in_xdg_data_dirs() {
+  t=$(new_tmp flatpak)
+  live_env "$t"
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  line=$(printf '%s\n' "$out" | sed -n 's/^xdg_data_dirs=//p')
+  for want in "/var/lib/flatpak/exports/share" "$t/home/.local/share/flatpak/exports/share"; do
+    count=$(printf '%s' ":$line:" | tr ':' '\n' | grep -c -x -F "$want" || true)
+    if [ "$count" != "1" ]; then
+      not_ok "test_flatpak_exports_in_xdg_data_dirs" "$want x$count in: $line"
+      rm -rf "$t"; return
+    fi
+  done
+  # Pre-existing entries are not duplicated.
+  XDG_DATA_DIRS="/var/lib/flatpak/exports/share:/usr/share"; export XDG_DATA_DIRS
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  line=$(printf '%s\n' "$out" | sed -n 's/^xdg_data_dirs=//p')
+  count=$(printf '%s' ":$line:" | tr ':' '\n' | grep -c -x -F "/var/lib/flatpak/exports/share" || true)
+  if [ "$count" != "1" ]; then
+    not_ok "test_flatpak_exports_in_xdg_data_dirs" "duplicated: $line"
+  else
+    ok "test_flatpak_exports_in_xdg_data_dirs"
+  fi
+  rm -rf "$t"
+}
+
+test_theme_scoped_to_session() {
+  t=$(new_tmp theme)
+  live_env "$t"
+  CROS_THEME="1"; export CROS_THEME
+  CROS_THEME_MODE="dark"; export CROS_THEME_MODE
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  gtk=$(sed -n 's/^GTK_THEME=//p' "$t/stub/chrome.env" 2>/dev/null)
+  qt=$(sed -n 's/^QT_QPA_PLATFORMTHEME=//p' "$t/stub/chrome.env" 2>/dev/null)
+  cfg=$(sed -n 's/^XDG_CONFIG_DIRS=//p' "$t/stub/chrome.env" 2>/dev/null)
+  if [ "$gtk" != "CrosJelly-Dark" ]; then
+    not_ok "test_theme_scoped_to_session" "GTK_THEME=$gtk"
+  elif [ -z "$qt" ] || [ "$qt" = "(unset)" ]; then
+    not_ok "test_theme_scoped_to_session" "QT_QPA_PLATFORMTHEME unset"
+  else
+    first_dir=$(printf '%s' "$cfg" | cut -d: -f1)
+    if [ -f "$first_dir/gtk-3.0/settings.ini" ] && [ -f "$first_dir/gtk-4.0/settings.ini" ]; then
+      if grep -q "CrosIcons-Dark" "$first_dir/gtk-3.0/settings.ini" \
+        && [ -z "$(ls -A "$t/home" 2>/dev/null)" ]; then
+        ok "test_theme_scoped_to_session"
+      else
+        not_ok "test_theme_scoped_to_session" "icon theme or HOME touched: $(ls -A "$t/home")"
+      fi
+    else
+      not_ok "test_theme_scoped_to_session" "no settings.ini in $first_dir"
+    fi
+  fi
+  rm -rf "$t"
+}
+
+test_polkit_and_portal_started() {
+  t=$(new_tmp polkit)
+  live_env "$t"
+  stub_recorder "$t/stub" "polkit-kde-agent"
+  stub_recorder "$t/stub" "xdg-desktop-portal"
+  CROS_ASH_POLKIT_AGENT="0"; export CROS_ASH_POLKIT_AGENT
+  CROS_PORTAL="auto"; export CROS_PORTAL
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_polkit_and_portal_started" "session exited nonzero"
+    rm -rf "$t"; return
+  fi
+  if ! wait_for "$t/stub/polkit-kde-agent.env"; then
+    not_ok "test_polkit_and_portal_started" "polkit agent never started"
+  elif ! wait_for "$t/stub/xdg-desktop-portal.env"; then
+    not_ok "test_polkit_and_portal_started" "portal never started"
+  else
+    desk=$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' "$t/stub/xdg-desktop-portal.env")
+    if [ "$desk" = "Cros" ]; then
+      ok "test_polkit_and_portal_started"
+    else
+      not_ok "test_polkit_and_portal_started" "portal desktop=$desk"
+    fi
+  fi
+  rm -rf "$t"
+}
+
+test_ash_polkit_agent_default() {
+  t=$(new_tmp ashpolkit)
+  live_env "$t"
+  stub_recorder "$t/stub" "polkit-kde-agent"
+  stub_recorder "$t/stub" "xdg-desktop-portal"
+  CROS_PORTAL="auto"; export CROS_PORTAL
+  # Default: Ash carries the built-in agent, no external one starts.
+  unset CROS_ASH_POLKIT_AGENT
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  sleep 1
+  if [ -e "$t/stub/polkit-kde-agent.env" ]; then
+    not_ok "test_ash_polkit_agent_default" "external agent started despite Ash built-in"
+  elif ! wait_for "$t/stub/xdg-desktop-portal.env"; then
+    not_ok "test_ash_polkit_agent_default" "portal never started"
+  else
+    ok "test_ash_polkit_agent_default"
+  fi
+  rm -rf "$t"
+}
+
+test_software_fallback
+test_shell_only_flag
+test_launcher_flags
+test_nested_wayland
+test_features_conf
+test_xwayland_started
+test_xwayland_absent_boots
+test_no_weston
+test_no_systemd_calls
+test_starts_helpers_without_manager
+test_flatpak_exports_in_xdg_data_dirs
+test_theme_scoped_to_session
+test_polkit_and_portal_started
+test_ash_polkit_agent_default
+
+printf '1..%d\n' "$N"
+printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]
+
+
+
+
