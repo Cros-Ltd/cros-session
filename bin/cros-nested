@@ -1,0 +1,146 @@
+#!/bin/sh
+# cros-nested: run the Cros session nested inside another compositor or
+# container for development and end-to-end tests.
+#
+# Containers have no system bus at all, and chrome aborts when the system
+# bus socket does not exist, so nested starts a private system bus first
+# and supervises cros-session under it. System services are honestly
+# absent on that bus unless the caller also starts the cros-helpers
+# system daemons there; power, portal and desktop bridge still come up
+# on the session bus via cros-session itself.
+#
+# Environment (all optional, defaults in parentheses):
+#   CROS_SESSION_BIN (/usr/bin/cros-session)
+#   CROS_NESTED_BUS_NAME (cros-system-bus): socket under the runtime dir
+#   CROS_NESTED_DRY_RUN (0): print the plan, start nothing.
+# Any CROS_* cros-session setting passes through; WAYLAND_DISPLAY must
+# point at the host compositor. Ozone defaults to wayland (nested has no
+# DRM master); an explicit CROS_OZONE_PLATFORM still wins.
+set -u
+
+SESSION_BIN="${CROS_SESSION_BIN:-/usr/bin/cros-session}"
+BUS_NAME="${CROS_NESTED_BUS_NAME:-cros-system-bus}"
+
+case "$SESSION_BIN" in
+  */*) : ;;
+  *) SESSION_BIN=$(command -v "$SESSION_BIN" 2>/dev/null || true) ;;
+esac
+if [ -z "$SESSION_BIN" ] || [ ! -x "$SESSION_BIN" ]; then
+  echo "cros-nested: session entry not executable: ${CROS_SESSION_BIN:-/usr/bin/cros-session}." >&2
+  exit 1
+fi
+if ! command -v dbus-daemon >/dev/null 2>&1; then
+  echo "cros-nested: dbus-daemon not found." >&2
+  exit 1
+fi
+
+# The bus socket lives in the runtime dir when usable, else in a private
+# temp dir; XDG_RUNTIME_DIR itself passes through untouched (chrome needs
+# the host's dir for WAYLAND_DISPLAY).
+BUS_TMPDIR=""
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] \
+    && [ -w "$XDG_RUNTIME_DIR" ]; then
+  BUS_DIR="$XDG_RUNTIME_DIR"
+else
+  BUS_DIR=$(mktemp -d "/tmp/cros-nested-$(id -u).XXXXXX")
+  chmod 700 "$BUS_DIR"
+  BUS_TMPDIR="$BUS_DIR"
+fi
+BUS_SOCK="$BUS_DIR/$BUS_NAME"
+BUS_CONF="$BUS_DIR/.${BUS_NAME}-$$.conf"
+BUS_ADDRESS="unix:path=$BUS_SOCK"
+
+if [ -z "${CROS_OZONE_PLATFORM+x}" ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  CROS_OZONE_PLATFORM="wayland"
+  export CROS_OZONE_PLATFORM
+fi
+
+if [ "${CROS_NESTED_DRY_RUN:-0}" = "1" ]; then
+  printf 'mode=nested\n'
+  printf 'bus_socket=%s\n' "$BUS_SOCK"
+  printf 'bus_address=%s\n' "$BUS_ADDRESS"
+  printf 'session_bin=%s\n' "$SESSION_BIN"
+  printf 'ozone_platform=%s\n' "${CROS_OZONE_PLATFORM:-(unset)}"
+  printf 'launch_command=%s' "$SESSION_BIN"
+  for arg in "$@"; do
+    printf ' <%s>' "$arg"
+  done
+  printf '\n'
+  if [ -n "$BUS_TMPDIR" ]; then
+    rmdir "$BUS_TMPDIR" 2>/dev/null || true
+  fi
+  exit 0
+fi
+
+LOG_DIR="${CROS_LOG_DIR:-$BUS_DIR}"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="$BUS_DIR"
+
+BUS_PID=""
+SESSION_PID=""
+STATUS=0
+
+stop_bus() {
+  if [ -n "$BUS_PID" ]; then
+    kill "$BUS_PID" 2>/dev/null || true
+    wait "$BUS_PID" 2>/dev/null || true
+    BUS_PID=""
+  fi
+  rm -f "$BUS_SOCK" "$BUS_CONF"
+  if [ -n "$BUS_TMPDIR" ]; then
+    rm -rf "$BUS_TMPDIR"
+    BUS_TMPDIR=""
+  fi
+}
+
+on_term() {
+  if [ -n "$SESSION_PID" ]; then
+    kill -TERM "$SESSION_PID" 2>/dev/null || true
+    wait "$SESSION_PID" 2>/dev/null || true
+    SESSION_PID=""
+  fi
+  stop_bus
+  exit 143
+}
+
+trap on_term TERM INT
+
+rm -f "$BUS_SOCK"
+cat >"$BUS_CONF" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <listen>unix:path=$BUS_SOCK</listen>
+  <policy context="default">
+    <allow own="*"/>
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow receive_sender="*"/>
+    <allow send_requested_reply="true"/>
+  </policy>
+</busconfig>
+EOF
+dbus-daemon --config-file="$BUS_CONF" --nopidfile \
+  >>"$LOG_DIR/cros-nested-bus.log" 2>&1 &
+BUS_PID="$!"
+ready=0
+i=0
+while [ "$i" -lt 50 ]; do
+  if [ -S "$BUS_SOCK" ]; then ready=1; break; fi
+  if ! kill -0 "$BUS_PID" 2>/dev/null; then break; fi
+  sleep 0.1
+  i=$((i + 1))
+done
+if [ "$ready" != "1" ]; then
+  echo "cros-nested: private system bus failed to start." >&2
+  stop_bus
+  exit 1
+fi
+DBUS_SYSTEM_BUS_ADDRESS="$BUS_ADDRESS"
+export DBUS_SYSTEM_BUS_ADDRESS
+
+"$SESSION_BIN" "$@" &
+SESSION_PID="$!"
+wait "$SESSION_PID"
+STATUS="$?"
+SESSION_PID=""
+stop_bus
+exit "$STATUS"

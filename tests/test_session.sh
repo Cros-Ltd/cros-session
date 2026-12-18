@@ -106,6 +106,7 @@ EOF
 live_env() {
   # $1 = tmp dir
   unset CROS_SESSION_DRY_RUN CROS_OZONE_PLATFORM CROS_SHELL_ONLY CROS_XWAYLAND
+  unset CROS_NESTED_DRY_RUN CROS_NESTED_BUS_NAME CROS_SESSION_BIN
   unset CROS_ASH_POLKIT_AGENT CROS_THEME_MODE CROS_EXO_SOCKET_TIMEOUT
   unset CROS_FIRST_BOOT CROS_LOGIN_USER CROS_LOGIN_MANAGER
   unset CROS_POLKIT_AGENT CROS_X11_DISPLAY XDG_DATA_DIRS WAYLAND_DISPLAY
@@ -671,6 +672,114 @@ test_portal_conf_routes_to_backend() {
   ok "test_portal_conf_routes_to_backend"
 }
 
+# nested_stub_session <dir>: fake cros-session for cros-nested: records the
+# bus address, pings the private system bus, exits 3 (status passthrough).
+nested_stub_session() {
+  cat >"$1/nested-session-stub" <<'EOF'
+#!/bin/sh
+out="${CROS_STUB_OUT:?}"
+{
+  printf 'DBUS_SYSTEM_BUS_ADDRESS=%s\n' "${DBUS_SYSTEM_BUS_ADDRESS-(unset)}"
+  if [ -n "${DBUS_SYSTEM_BUS_ADDRESS:-}" ] \
+      && dbus-send --system --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.Peer.Ping \
+        >/dev/null 2>&1; then
+    printf 'bus_ping=ok\n'
+  else
+    printf 'bus_ping=fail\n'
+  fi
+} >"$out/nested-session-stub.env"
+exit 3
+EOF
+  chmod +x "$1/nested-session-stub"
+}
+
+test_nested_dry_run() {
+  t=$(new_tmp nesteddry)
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  CROS_NESTED_DRY_RUN=1; export CROS_NESTED_DRY_RUN
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  out=$(sh "$REPO_ROOT/bin/cros-nested" --some-flag 2>/dev/null)
+  case "$out" in
+    *"bus_socket=$t/run/cros-system-bus"*) : ;;
+    *) not_ok "test_nested_dry_run" "bus socket not planned: $out"; rm -rf "$t"; return ;;
+  esac
+  case "$out" in
+    *"bus_address=unix:path=$t/run/cros-system-bus"*) : ;;
+    *) not_ok "test_nested_dry_run" "bus address not planned: $out"; rm -rf "$t"; return ;;
+  esac
+  case "$out" in
+    *"launch_command=$t/stub/nested-session-stub <--some-flag>"*) : ;;
+    *) not_ok "test_nested_dry_run" "launch not planned: $out"; rm -rf "$t"; return ;;
+  esac
+  if [ -e "$t/run/cros-system-bus" ]; then
+    not_ok "test_nested_dry_run" "dry run created the bus socket"
+  else
+    ok "test_nested_dry_run"
+  fi
+  rm -rf "$t"
+}
+
+test_nested_starts_bus_and_supervises() {
+  t=$(new_tmp nestlive)
+  if ! command -v dbus-daemon >/dev/null 2>&1 \
+      || ! command -v dbus-send >/dev/null 2>&1; then
+    N=$((N + 1)); PASS=$((PASS + 1))
+    printf 'ok %d - %s # SKIP no dbus-daemon/dbus-send\n' "$N" "test_nested_starts_bus_and_supervises"
+    rm -rf "$t"; return
+  fi
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  # Containers have no system bus at all, and chrome aborts on a NULL
+  # system connection: nested must provide a live one and clean it up.
+  sh "$REPO_ROOT/bin/cros-nested" >/dev/null 2>&1
+  status=$?
+  if [ "$status" != "3" ]; then
+    not_ok "test_nested_starts_bus_and_supervises" "status $status, want stub status 3"
+    rm -rf "$t"; return
+  fi
+  if ! wait_for "$t/stub/nested-session-stub.env"; then
+    not_ok "test_nested_starts_bus_and_supervises" "session stub never ran"
+    rm -rf "$t"; return
+  fi
+  addr=$(sed -n 's/^DBUS_SYSTEM_BUS_ADDRESS=//p' "$t/stub/nested-session-stub.env")
+  ping=$(sed -n 's/^bus_ping=//p' "$t/stub/nested-session-stub.env")
+  if [ "$addr" != "unix:path=$t/run/cros-system-bus" ]; then
+    not_ok "test_nested_starts_bus_and_supervises" "bus address $addr"
+  elif [ "$ping" != "ok" ]; then
+    not_ok "test_nested_starts_bus_and_supervises" "private bus did not answer"
+  elif [ -e "$t/run/cros-system-bus" ]; then
+    not_ok "test_nested_starts_bus_and_supervises" "bus socket leaked"
+  else
+    ok "test_nested_starts_bus_and_supervises"
+  fi
+  rm -rf "$t"
+}
+
+test_nested_defaults_to_wayland() {
+  t=$(new_tmp nestozone)
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  CROS_NESTED_DRY_RUN=1; export CROS_NESTED_DRY_RUN
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  WAYLAND_DISPLAY="wayland-9"; export WAYLAND_DISPLAY
+  unset CROS_OZONE_PLATFORM
+  out=$(sh "$REPO_ROOT/bin/cros-nested" 2>/dev/null)
+  case "$out" in
+    *"ozone_platform=wayland"*) : ;;
+    *) not_ok "test_nested_defaults_to_wayland" "nested did not default to wayland: $out"; rm -rf "$t"; return ;;
+  esac
+  CROS_OZONE_PLATFORM="drm"; export CROS_OZONE_PLATFORM
+  out=$(sh "$REPO_ROOT/bin/cros-nested" 2>/dev/null)
+  case "$out" in
+    *"ozone_platform=drm"*) ok "test_nested_defaults_to_wayland" ;;
+    *) not_ok "test_nested_defaults_to_wayland" "explicit ozone overridden: $out" ;;
+  esac
+  rm -rf "$t"
+}
+
 test_software_fallback
 test_oobe_skipped_on_installed_system
 test_shell_only_flag
@@ -690,6 +799,9 @@ test_exo_socket_name
 test_policy_seed_declares_unmanaged
 test_portal_bin_override
 test_portal_conf_routes_to_backend
+test_nested_dry_run
+test_nested_starts_bus_and_supervises
+test_nested_defaults_to_wayland
 
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"

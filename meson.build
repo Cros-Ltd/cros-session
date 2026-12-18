@@ -19,6 +19,7 @@ executable('cros-unlock-check',
 install_data(
   'bin/cros-session',
   'bin/cros-shell',
+  'bin/cros-nested',
   'bin/cros-open-url',
   'bin/cros-open-folder',
   install_dir: get_option('bindir'),

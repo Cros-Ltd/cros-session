@@ -60,7 +60,16 @@ Precedence: environment > `~/.config/cros/*.conf` > `/etc/cros/features.conf`
 | `CROS_FEATURES_CONF` | `/etc/cros/features.conf` | system features file |
 | `CROS_USER_CONF_DIR` | `$XDG_CONFIG_HOME/cros` | user conf dir |
 
-## Nested development
+## Nested development (`cros-nested`)
+
+```sh
+CROS_ASH_HOST_WINDOW_BOUNDS=1366x768 CROS_DISABLE_SANDBOX=1 cros-nested
+```
+
+`cros-nested` supervises `cros-session` (`CROS_SESSION_BIN`) under a private
+system bus (`CROS_NESTED_BUS_NAME`, default `cros-system-bus`) and defaults
+ozone to wayland; `CROS_NESTED_DRY_RUN=1` prints the plan. Plain
+`cros-session` also works nested where a system bus already exists:
 
 ```sh
 CROS_OZONE_PLATFORM=wayland CROS_ASH_HOST_WINDOW_BOUNDS=1366x768 \
