@@ -101,6 +101,7 @@ live_env() {
   # $1 = tmp dir
   unset CROS_SESSION_DRY_RUN CROS_OZONE_PLATFORM CROS_SHELL_ONLY CROS_XWAYLAND
   unset CROS_ASH_POLKIT_AGENT CROS_THEME_MODE CROS_EXO_SOCKET_TIMEOUT
+  unset CROS_FIRST_BOOT CROS_LOGIN_USER CROS_LOGIN_MANAGER
   unset CROS_POLKIT_AGENT CROS_X11_DISPLAY XDG_DATA_DIRS WAYLAND_DISPLAY
   mkdir -p "$1/home" "$1/run" "$1/stub" "$1/x11sock" "$1/x11lock" "$1/log"
   chmod 700 "$1/run"
@@ -199,6 +200,9 @@ test_shell_only_flag() {
 test_launcher_flags() {
   t=$(new_tmp flags)
   live_env "$t"
+  # Login-mode flags: the default (installed) mode starts the local session
+  # directly, covered by test_oobe_skipped_on_installed_system.
+  CROS_FIRST_BOOT=1; export CROS_FIRST_BOOT
   sh "$SESSION_BIN" >/dev/null 2>&1
   wait_for "$t/stub/chrome.env" || true
   args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
@@ -463,7 +467,85 @@ test_ash_polkit_agent_default() {
   rm -rf "$t"
 }
 
+test_oobe_skipped_on_installed_system() {
+  t=$(new_tmp oobe)
+  live_env "$t"
+  account="$(id -un)@local.cros"
+  want_hash=$(printf '%s' "$account" | sha256sum | cut -d' ' -f1)
+
+  # Case A: installed system (no CROS_FIRST_BOOT) marks OOBE done and
+  # starts the logged-in Linux user's local session directly.
+  mkdir -p "$t/data"
+  printf '{"KeepMe":{"x":1},"LoggedInUsers":["other@example"]}' \
+    >"$t/data/Local State"
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_oobe_skipped_on_installed_system" "session exited nonzero (installed)"
+    rm -rf "$t"; return
+  fi
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--login-user=$account"*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "missing --login-user=$account: $args"; rm -rf "$t"; return ;;
+  esac
+  case "$args" in
+    *"--login-profile=$want_hash"*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "missing --login-profile=$want_hash: $args"; rm -rf "$t"; return ;;
+  esac
+  case "$args" in
+    *"--login-manager"*) not_ok "test_oobe_skipped_on_installed_system" "login screen on installed system: $args"; rm -rf "$t"; return ;;
+  esac
+  if [ ! -e "$t/data/.oobe_completed" ]; then
+    not_ok "test_oobe_skipped_on_installed_system" "no .oobe_completed marker"
+    rm -rf "$t"; return
+  fi
+  state=$(cat "$t/data/Local State" 2>/dev/null)
+  case "$state" in
+    *'"OobeComplete": true'* | *'"OobeComplete":true'*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "OobeComplete not seeded: $state"; rm -rf "$t"; return ;;
+  esac
+  case "$state" in
+    *"$account"*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "account not registered: $state"; rm -rf "$t"; return ;;
+  esac
+  case "$state" in
+    *'"KeepMe"'*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "existing Local State clobbered: $state"; rm -rf "$t"; return ;;
+  esac
+  case "$state" in
+    *'other@example'*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "existing user dropped: $state"; rm -rf "$t"; return ;;
+  esac
+
+  # Case B: CROS_FIRST_BOOT=1 shows the full OOBE: login manager, no
+  # direct-login flags, no seeded completion state.
+  rm -f "$t/stub/chrome.env"
+  CROS_USER_DATA_DIR="$t/data-firstboot"; export CROS_USER_DATA_DIR
+  CROS_FIRST_BOOT=1; export CROS_FIRST_BOOT
+  if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
+    not_ok "test_oobe_skipped_on_installed_system" "session exited nonzero (first boot)"
+    rm -rf "$t"; return
+  fi
+  wait_for "$t/stub/chrome.env" || true
+  args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
+  case "$args" in
+    *"--login-manager"*) : ;;
+    *) not_ok "test_oobe_skipped_on_installed_system" "first boot lacks --login-manager: $args"; rm -rf "$t"; return ;;
+  esac
+  case "$args" in
+    *"--login-user="*) not_ok "test_oobe_skipped_on_installed_system" "first boot passes --login-user: $args"; rm -rf "$t"; return ;;
+  esac
+  if [ -e "$t/data-firstboot/.oobe_completed" ] \
+      || [ -e "$t/data-firstboot/Local State" ]; then
+    not_ok "test_oobe_skipped_on_installed_system" "first boot seeded OOBE state"
+    rm -rf "$t"; return
+  fi
+  ok "test_oobe_skipped_on_installed_system"
+  rm -rf "$t"
+}
+
 test_software_fallback
+test_oobe_skipped_on_installed_system
 test_shell_only_flag
 test_launcher_flags
 test_nested_wayland

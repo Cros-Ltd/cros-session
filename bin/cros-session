@@ -8,6 +8,8 @@
 #
 # Key environment (see data/features.conf and docs/ for the full list):
 #   CROS_OZONE_PLATFORM (drm), CROS_SHELL_ONLY (1),
+#   CROS_FIRST_BOOT (0): "1" shows the full OOBE (distro first boot);
+#     otherwise OOBE is marked done and the Linux user's session starts.
 #   CROS_SESSION_DRY_RUN (0): print the session plan, start nothing.
 #   CROS_SESSION_ON_EXIT (restart): "exit" runs chrome once (tests, kiosks).
 set -u
@@ -112,6 +114,124 @@ if [ -d "$USER_CONF_DIR" ]; then
   done
 fi
 cros_apply_conf "$FEATURES_CONF"
+
+# OOBE: an already-installed system never shows it. The distro user, network,
+# locale and timezone already exist, and the DM/greeter authenticated the
+# Linux user, so the session marks OOBE completed and starts that user's
+# local session directly. Only CROS_FIRST_BOOT=1 (a distro shipping Cros as
+# its default on first boot) shows the full OOBE.
+#
+# Ash reads completion from Local State (the "OobeComplete" boolean pref,
+# ash::prefs::kOobeComplete) plus the .oobe_completed marker in the
+# user-data dir (GetOobeCompleteFlagPath in
+# chrome/browser/ash/login/startup_utils.cc). The direct session passes
+# --login-user/--login-profile ("the user which is already logged in";
+# ChromeSessionManager shows the login screen whenever --login-manager is
+# present, so it is dropped) with the local-account user context
+# USER@local.cros that the local-accounts patches authenticate offline.
+# The profile value is the sha256 of the account id, matching cryptohome's
+# username-hash convention for the u-<hash> profile dir.
+cros_login_hash() {
+  # $1 = account id; prints lowercase hex sha256, or fails.
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$1"
+  else
+    return 1
+  fi
+}
+
+# $1 = user-data dir, $2 = account id. Idempotent: only adds state, never
+# removes; a returning user's Local State keeps every other key.
+cros_seed_oobe_done() {
+  mkdir -p "$1" 2>/dev/null || {
+    echo "cros-session: cannot create $1; OOBE state not seeded." >&2
+    return 0
+  }
+  : >>"$1/.oobe_completed" 2>/dev/null || \
+    echo "cros-session: cannot write $1/.oobe_completed." >&2
+  if command -v python3 >/dev/null 2>&1; then
+    CROS_SEED_STATE="$1/Local State" CROS_SEED_ACCOUNT="$2" python3 - <<'EOF' || \
+      echo "cros-session: Local State merge failed; login may show OOBE." >&2
+import json, os
+path = os.environ["CROS_SEED_STATE"]
+account = os.environ["CROS_SEED_ACCOUNT"]
+try:
+    with open(path, encoding="utf-8") as handle:
+        state = json.load(handle)
+except (OSError, ValueError):
+    state = {}
+if not isinstance(state, dict):
+    state = {}
+state["OobeComplete"] = True
+users = state.get("LoggedInUsers")
+if not isinstance(users, list):
+    users = []
+if account not in users:
+    users.append(account)
+state["LoggedInUsers"] = users
+types = state.get("UserType")
+if not isinstance(types, dict):
+    types = {}
+types.setdefault(account, 0)
+state["UserType"] = types
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(state, handle)
+EOF
+  elif [ ! -e "$1/Local State" ]; then
+    esc=$(printf '%s' "$2" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    printf '{"OobeComplete":true,"LoggedInUsers":["%s"],"UserType":{"%s":0}}\n' \
+      "$esc" "$esc" >"$1/Local State" 2>/dev/null || \
+      echo "cros-session: cannot write $1/Local State." >&2
+  elif grep -q '"OobeComplete"[[:space:]]*:[[:space:]]*true' "$1/Local State" \
+      2>/dev/null && grep -qF "$2" "$1/Local State" 2>/dev/null; then
+    : # already seeded; nothing to merge without python3
+  else
+    echo "cros-session: python3 missing; cannot merge OOBE state." >&2
+  fi
+}
+
+# Wake the session-manager shim by its bus name (D-Bus activation starts the
+# cros-helpers shim as root when installed). Best effort: chrome makes the
+# same call itself and falls back to a fake client without the shim.
+cros_ping_session_manager() {
+  command -v dbus-send >/dev/null 2>&1 || return 0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 10 dbus-send --system --print-reply \
+      --dest=org.chromium.SessionManager /org/chromium/SessionManager \
+      org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1
+  else
+    dbus-send --system --print-reply \
+      --dest=org.chromium.SessionManager /org/chromium/SessionManager \
+      org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1
+  fi
+  if [ "$?" -ne 0 ]; then
+    echo "cros-session: org.chromium.SessionManager not on the system bus." >&2
+  fi
+  return 0
+}
+
+CROS_OOBE_STATE="full"
+CROS_LOGIN_HASH=""
+if [ "${CROS_FIRST_BOOT:-0}" != "1" ]; then
+  CROS_LOGIN_USER="${CROS_LOGIN_USER:-$(id -un)@local.cros}"
+  # Same default as cros-shell, exported so both use one identical dir.
+  CROS_USER_DATA_DIR="${CROS_USER_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/cros/cros-shell}"
+  export CROS_USER_DATA_DIR
+  if [ "${CROS_LOGIN_MANAGER:-0}" = "1" ]; then
+    # Explicit login screen: OOBE stays seeded done, chrome shows login.
+    CROS_OOBE_STATE="login"
+  elif CROS_LOGIN_HASH=$(cros_login_hash "$CROS_LOGIN_USER") \
+      && [ -n "$CROS_LOGIN_HASH" ]; then
+    CROS_OOBE_STATE="direct"
+    CROS_LOGIN_MANAGER=0; export CROS_LOGIN_MANAGER
+    set -- "$@" "--login-user=$CROS_LOGIN_USER" "--login-profile=$CROS_LOGIN_HASH"
+  else
+    echo "cros-session: cannot hash the login name; OOBE seeded, login screen stays." >&2
+    CROS_OOBE_STATE="login"
+  fi
+fi
 
 # Append a dir to a colon list only when missing.
 cros_list_append() {
@@ -452,6 +572,12 @@ if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
   printf 'ozone_platform=%s\n' "$CROS_OZONE_PLATFORM"
   printf 'software_rendering=%s\n' "$CROS_SOFTWARE_RENDERING"
   printf 'shell_only=%s\n' "${CROS_SHELL_ONLY:-1}"
+  printf 'oobe=%s\n' "$CROS_OOBE_STATE"
+  if [ "$CROS_OOBE_STATE" = "direct" ]; then
+    printf 'login_user=%s\n' "$CROS_LOGIN_USER"
+  else
+    printf 'login_user=none\n'
+  fi
   printf 'helpers=%s\n' "$HELPERS_STATE"
   if [ -n "$X11_DISPLAY_PICKED" ]; then
     printf 'xwayland=would-start\nx11_display=%s\n' "$X11_DISPLAY_PICKED"
@@ -480,6 +606,13 @@ if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
   done
   printf '\n'
   exit 0
+fi
+
+if [ "$CROS_OOBE_STATE" != "full" ]; then
+  cros_seed_oobe_done "$CROS_USER_DATA_DIR" "$CROS_LOGIN_USER"
+  if [ "$CROS_OOBE_STATE" = "direct" ]; then
+    cros_ping_session_manager
+  fi
 fi
 
 start_helpers

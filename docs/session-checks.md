@@ -6,6 +6,8 @@ Run after installing a build, before reporting pilot results. Logs live in
 
 ## Desktop
 
+- [ ] Installed system boots straight into the user's session (no OOBE;
+      full OOBE only with `CROS_FIRST_BOOT=1`).
 - [ ] Shelf, launcher and overview open; desks and quick settings respond.
 - [ ] Wi-Fi connects and the UI shows state; audio plays; battery shows;
       suspend and resume work; lock asks for the password and unlocks.

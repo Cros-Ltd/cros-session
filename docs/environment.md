@@ -31,6 +31,8 @@ Precedence: environment > `~/.config/cros/*.conf` > `/etc/cros/features.conf`
 | Variable | Default | Meaning |
 |---|---|---|
 | `CROS_SHELL_BIN` | `/usr/bin/cros-shell` | launcher to run |
+| `CROS_FIRST_BOOT` | `0` | `1` shows the full OOBE (distro first boot); else skip to session |
+| `CROS_LOGIN_USER` | `$USER@local.cros` | local account started directly (skip mode) |
 | `CROS_SESSION_DRY_RUN` | `0` | print the session plan, start nothing |
 | `CROS_SESSION_ON_EXIT` | `restart` | `exit` runs chrome once (tests, kiosks) |
 | `CROS_RESTART_DELAY` | `1` | seconds between restarts |
