@@ -30,6 +30,27 @@ EXO_WAYLAND_DISPLAY="${EXO_WAYLAND_DISPLAY:-exo-wayland-0}"
 export XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP
 export EXO_WAYLAND_DISPLAY
 
+# Native toolkit defaults: every app Ash launches inherits these and
+# opens on the session's Wayland server. Each is set only when unset,
+# so a user choice always wins. (WAYLAND_DISPLAY itself is per-launch,
+# set by chrome where it spawns: a session-global value would point
+# nested runs at the wrong compositor.)
+if [ -z "${MOZ_ENABLE_WAYLAND:-}" ]; then
+  MOZ_ENABLE_WAYLAND=1; export MOZ_ENABLE_WAYLAND
+fi
+if [ -z "${QT_QPA_PLATFORM:-}" ]; then
+  QT_QPA_PLATFORM="wayland;xcb"; export QT_QPA_PLATFORM
+fi
+if [ -z "${GDK_BACKEND:-}" ]; then
+  GDK_BACKEND="wayland,x11"; export GDK_BACKEND
+fi
+if [ -z "${SDL_VIDEODRIVER:-}" ]; then
+  SDL_VIDEODRIVER="wayland"; export SDL_VIDEODRIVER
+fi
+if [ -z "${_JAVA_AWT_WM_NONREPARENTING:-}" ]; then
+  _JAVA_AWT_WM_NONREPARENTING=1; export _JAVA_AWT_WM_NONREPARENTING
+fi
+
 CREATED_RUNTIME_DIR=""
 HELPER_PID=""
 POLKIT_PID=""
@@ -910,24 +931,71 @@ load_x11_resources() {
   done
 }
 
+# True when the exo socket accepts a connection. A socket file that
+# merely exists proves nothing: a stale file from a previous run, or a
+# server that has not started listening yet, both refuse, and a
+# satellite started against either exits NoCompositor.
+cros_exo_accepts() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import socket,sys; s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(sys.argv[1])' \
+      "$1" 2>/dev/null
+  else
+    [ -S "$1" ]
+  fi
+}
+
+# Wait up to $2 seconds for exo to accept connections. Timeout 0 skips
+# the wait and reports success (tests, already-running servers).
+cros_wait_exo_socket() {
+  [ "$2" = "0" ] && return 0
+  waited=0
+  while [ "$waited" -lt "$2" ]; do
+    cros_exo_accepts "$1" && return 0
+    sleep 1
+    waited=$((waited + 1))
+  done
+  cros_exo_accepts "$1"
+}
+
 start_x11_bridge() {
   [ -n "$X11_DISPLAY_PICKED" ] || return 0
   socket="$XDG_RUNTIME_DIR/$EXO_WAYLAND_DISPLAY"
   timeout="${CROS_EXO_SOCKET_TIMEOUT:-30}"
+  max_quick="${CROS_XWAYLAND_MAX_QUICK_RESTARTS:-5}"
   xw_log="/dev/null"
   [ -n "$CROS_LOG_DIR" ] && xw_log="$CROS_LOG_DIR/xwayland-satellite.log"
   (
-    if [ "$timeout" != "0" ]; then
-      waited=0
-      while [ ! -S "$socket" ] && [ "$waited" -lt "$timeout" ]; do
-        sleep 1
-        waited=$((waited + 1))
-      done
-      [ -S "$socket" ] || exit 0
+    satpid=""
+    trap 'kill ${satpid:-} 2>/dev/null; exit 0' TERM INT
+    if ! cros_wait_exo_socket "$socket" "$timeout"; then
+      echo "cros-session: exo socket never accepted connections; no X11 bridge." >&2
+      exit 0
     fi
-    load_x11_resources &
-    WAYLAND_DISPLAY="$EXO_WAYLAND_DISPLAY" DISPLAY="$X11_DISPLAY_PICKED" \
-      exec xwayland-satellite "$X11_DISPLAY_PICKED"
+    # Supervised: a satellite that dies (an exo hiccup, a crash) is
+    # started again so X11 apps keep working until the desktop exits.
+    # Five quick deaths in a row give up instead of spinning forever.
+    quick=0
+    while :; do
+      started=$(date +%s)
+      WAYLAND_DISPLAY="$EXO_WAYLAND_DISPLAY" DISPLAY="$X11_DISPLAY_PICKED" \
+        xwayland-satellite "$X11_DISPLAY_PICKED" >>"$xw_log" 2>&1 &
+      satpid="$!"
+      load_x11_resources &
+      wait "$satpid" 2>/dev/null
+      satpid=""
+      ended=$(date +%s)
+      if [ "$((ended - started))" -lt 5 ]; then
+        quick=$((quick + 1))
+      else
+        quick=0
+      fi
+      if [ "$quick" -ge "$max_quick" ]; then
+        echo "cros-session: xwayland-satellite keeps dying; giving up." >&2
+        exit 0
+      fi
+      echo "cros-session: xwayland-satellite exited; restarting." >&2
+      sleep 1
+    done
   ) >>"$xw_log" 2>&1 &
   XW_PID="$!"
 }

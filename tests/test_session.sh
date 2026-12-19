@@ -65,10 +65,15 @@ out="${CROS_STUB_OUT:?}"
       XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
       GTK_THEME QT_QPA_PLATFORMTHEME XDG_CONFIG_DIRS XDG_DATA_DIRS \
       XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT \
+      MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM GDK_BACKEND SDL_VIDEODRIVER \
+      _JAVA_AWT_WM_NONREPARENTING \
       DBUS_SESSION_BUS_ADDRESS; do
     eval "printf '%s=%s\n' \"$v\" \"\${$v-(unset)}\""
   done
 } >"$out/chrome.env"
+if [ -n "${CROS_STUB_SLEEP:-}" ]; then
+  sleep "$CROS_STUB_SLEEP"
+fi
 exit 0
 EOF
   chmod +x "$1/chrome"
@@ -112,6 +117,11 @@ live_env() {
   unset CROS_NESTED_PRIVATE_RUNTIME CROS_NESTED_PIPEWIRE
   unset CROS_NESTED_PIPEWIRE_TIMEOUT PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
   unset PULSE_SERVER
+  unset CROS_XWAYLAND_MAX_QUICK_RESTARTS
+  unset MOZ_ENABLE_WAYLAND QT_QPA_PLATFORM GDK_BACKEND SDL_VIDEODRIVER
+  unset _JAVA_AWT_WM_NONREPARENTING
+  unset CROS_STUB_SLEEP
+  unset EXO_WAYLAND_DISPLAY
   unset CROS_ASH_POLKIT_AGENT CROS_THEME_MODE CROS_EXO_SOCKET_TIMEOUT
   unset CROS_FIRST_BOOT CROS_LOGIN_USER CROS_LOGIN_MANAGER
   unset CROS_POLKIT_AGENT CROS_X11_DISPLAY XDG_DATA_DIRS WAYLAND_DISPLAY
@@ -272,6 +282,10 @@ test_xwayland_started() {
   t=$(new_tmp xwayland)
   live_env "$t"
   stub_recorder "$t/stub" "xwayland-satellite"
+  # Chrome outlives the satellite startup: the supervisor wins that race
+  # in every real run, but an instant chrome stub would usually beat it
+  # to the session teardown.
+  CROS_STUB_SLEEP=1; export CROS_STUB_SLEEP
   CROS_XWAYLAND="auto"; export CROS_XWAYLAND
   CROS_EXO_SOCKET_TIMEOUT="0"; export CROS_EXO_SOCKET_TIMEOUT
   if ! sh "$SESSION_BIN" >/dev/null 2>&1; then
@@ -1449,6 +1463,129 @@ test_nested_pipewire_started_and_stopped() {
 }
 
 test_nested_pipewire_started_and_stopped
+
+test_session_toolkit_env() {
+  t=$(new_tmp toolkit); live_env "$t"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  for want in "MOZ_ENABLE_WAYLAND=1" "QT_QPA_PLATFORM=wayland;xcb" \
+      "GDK_BACKEND=wayland,x11" "SDL_VIDEODRIVER=wayland" \
+      "_JAVA_AWT_WM_NONREPARENTING=1"; do
+    if ! grep -q "^$want$" "$t/stub/chrome.env" 2>/dev/null; then
+      not_ok "test_session_toolkit_env" "missing $want"
+      rm -rf "$t"; return
+    fi
+  done
+  # A user choice wins over the session default.
+  rm -f "$t/stub/chrome.env"
+  QT_QPA_PLATFORM="wayland"; export QT_QPA_PLATFORM
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  if grep -q "^QT_QPA_PLATFORM=wayland$" "$t/stub/chrome.env" 2>/dev/null; then
+    ok "test_session_toolkit_env"
+  else
+    not_ok "test_session_toolkit_env" "user QT_QPA_PLATFORM overridden"
+  fi
+  rm -rf "$t"
+}
+
+test_session_toolkit_env
+
+test_xwayland_waits_for_exo_accept() {
+  t=$(new_tmp xwwait)
+  if ! command -v python3 >/dev/null 2>&1; then
+    N=$((N + 1)); PASS=$((PASS + 1))
+    printf 'ok %d - %s # SKIP no python3\n' "$N" "test_xwayland_waits_for_exo_accept"
+    rm -rf "$t"; return
+  fi
+  live_env "$t"
+  stub_recorder "$t/stub" "xwayland-satellite"
+  # Chrome outlives the satellite startup so the assertion is not a race
+  # with the session teardown killing the supervisor first.
+  cat >"$t/stub/chrome" <<'EOF'
+#!/bin/sh
+sleep 2
+exit 0
+EOF
+  chmod +x "$t/stub/chrome"
+  CROS_XWAYLAND="auto"; export CROS_XWAYLAND
+  CROS_EXO_SOCKET_TIMEOUT="2"; export CROS_EXO_SOCKET_TIMEOUT
+  PATH="$t/stub:/run/current-system/sw/bin:/usr/bin:/bin"; export PATH
+  # A stale socket file that refuses connections must not start the
+  # satellite: connecting too early exits NoCompositor on the device.
+  touch "$t/run/exo-wayland-0"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  if [ -e "$t/stub/xwayland-satellite.env" ]; then
+    not_ok "test_xwayland_waits_for_exo_accept" "satellite started on a dead socket"
+    PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return
+  fi
+  # A socket that accepts starts it.
+  rm -f "$t/run/exo-wayland-0"
+  python3 - "$t/run/exo-wayland-0" >>"$t/python.log" 2>&1 <<'EOF' &
+import socket, sys, time
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(sys.argv[1])
+listener.listen(5)
+time.sleep(30)
+EOF
+  listener=$!
+  sleep 1
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  kill "$listener" 2>/dev/null || true
+  wait "$listener" 2>/dev/null || true
+  PATH="$SYS_PATH"; export PATH
+  if [ -e "$t/stub/xwayland-satellite.env" ]; then
+    ok "test_xwayland_waits_for_exo_accept"
+  else
+    not_ok "test_xwayland_waits_for_exo_accept" "satellite never started on live socket"
+  fi
+  rm -rf "$t"
+}
+
+test_xwayland_waits_for_exo_accept
+
+test_xwayland_restarts_and_gives_up() {
+  t=$(new_tmp xwrestart)
+  live_env "$t"
+  # Satellite stub: counts invocations, always fails fast.
+  cat >"$t/stub/xwayland-satellite" <<'EOF'
+#!/bin/sh
+printf 'run\n' >>"${CROS_STUB_OUT:?}/xwayland-satellite.calls"
+exit 1
+EOF
+  chmod +x "$t/stub/xwayland-satellite"
+  # Chrome stub that outlives the restarts so they are observable.
+  cat >"$t/stub/chrome" <<'EOF'
+#!/bin/sh
+sleep 5
+exit 0
+EOF
+  chmod +x "$t/stub/chrome"
+  CROS_XWAYLAND="auto"; export CROS_XWAYLAND
+  CROS_EXO_SOCKET_TIMEOUT="0"; export CROS_EXO_SOCKET_TIMEOUT
+  CROS_XWAYLAND_MAX_QUICK_RESTARTS="2"; export CROS_XWAYLAND_MAX_QUICK_RESTARTS
+  PATH="$t/stub:/run/current-system/sw/bin:/usr/bin:/bin"; export PATH
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  PATH="$SYS_PATH"; export PATH
+  calls=$(wc -l <"$t/stub/xwayland-satellite.calls" 2>/dev/null | tr -d '[:space:]')
+  case "$calls" in
+    ""|"0"|"1")
+      not_ok "test_xwayland_restarts_and_gives_up" "satellite ran $calls time(s), want restarts"
+      rm -rf "$t"; return ;;
+  esac
+  if [ "$calls" != "2" ]; then
+    not_ok "test_xwayland_restarts_and_gives_up" "satellite ran $calls times, want exactly 2 then give up"
+    rm -rf "$t"; return
+  fi
+  if grep -q "giving up" "$t/log/xwayland-satellite.log" 2>/dev/null; then
+    ok "test_xwayland_restarts_and_gives_up"
+  else
+    not_ok "test_xwayland_restarts_and_gives_up" "no give-up in satellite log"
+  fi
+  rm -rf "$t"
+}
+
+test_xwayland_restarts_and_gives_up
 
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
