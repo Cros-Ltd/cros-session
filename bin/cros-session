@@ -871,7 +871,22 @@ if [ "$CROS_OOBE_STATE" != "full" ]; then
   fi
 fi
 
+start_audio() {
+  # Ash drives PipeWire itself (PipeWireCrasAudioClient); the stack only
+  # has to be up first. CROS_AUDIO=0 skips this for user-managed audio.
+  if [ "${CROS_AUDIO:-1}" = "0" ]; then
+    return 0
+  fi
+  if ! command -v "${CROS_AUDIO_BIN:-cros-audio}" >/dev/null 2>&1; then
+    return 0
+  fi
+  "${CROS_AUDIO_BIN:-cros-audio}" ensure >/dev/null 2>&1 || \
+    echo "cros-session: PipeWire stack not ready; volume may stay silent." >&2
+  return 0
+}
+
 start_helpers
+start_audio
 start_polkit
 start_portal
 

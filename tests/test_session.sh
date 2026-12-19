@@ -1177,6 +1177,31 @@ test_open_url_http_uses_xdg_open
 test_open_url_file_uses_browser_service
 test_open_url_missing_xdg_open_fails_loud
 
+test_audio_ensured() {
+  t=$(new_tmp audio); live_env "$t"
+  stub_recorder "$t/stub" "cros-audio"
+  unset CROS_AUDIO
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  if [ -e "$t/stub/cros-audio.env" ] \
+      && grep -q "ensure" "$t/stub/cros-audio.env" 2>/dev/null; then
+    : # ensured by default; now the opt-out.
+  else
+    not_ok "test_audio_ensured" "cros-audio ensure never ran"
+    rm -rf "$t"; return
+  fi
+  rm -f "$t/stub/cros-audio.env" "$t/stub/chrome.env"
+  CROS_AUDIO=0; export CROS_AUDIO
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  if [ -e "$t/stub/cros-audio.env" ]; then
+    not_ok "test_audio_ensured" "cros-audio ran with CROS_AUDIO=0"
+  else
+    ok "test_audio_ensured"
+  fi
+  rm -rf "$t"
+}
+
+test_audio_ensured
+
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
