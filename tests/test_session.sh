@@ -436,7 +436,10 @@ test_theme_scoped_to_session() {
     if [ -f "$first_dir/gtk-3.0/settings.ini" ] && [ -f "$first_dir/gtk-4.0/settings.ini" ]; then
       if ! grep -q "CrosIcons-Dark" "$first_dir/gtk-3.0/settings.ini"; then
         not_ok "test_theme_scoped_to_session" "icon theme not dark in $first_dir"
-      elif [ -e "$t/home/.config" ]; then
+      elif [ -e "$t/home/.config/gtk-3.0/settings.ini" ] \
+          || [ -e "$t/home/.config/gtk-4.0/settings.ini" ]; then
+        # ~/.config itself may now exist (user-dirs.dirs); the theme must
+        # still not write its settings into the real home config.
         not_ok "test_theme_scoped_to_session" "theme touched ~/.config"
       else
         ok "test_theme_scoped_to_session"
@@ -1244,22 +1247,141 @@ test_no_browser_scheme_handler() {
 test_no_browser_scheme_handler
 
 test_shell_xdg_user_dirs() {
+  # user-dirs.dirs wins: localized names, an absolute path outside $HOME,
+  # Screenshots only inside XDG_PICTURES_DIR, and the one-time cleanup of
+  # the empty English folders older Cros created (referenced or non-empty
+  # folders stay).
   t=$(new_tmp xdgdirs); live_env "$t"
   unset CROS_ENABLE_LOCAL_ACCOUNTS
+  mkdir -p "$t/home/.config" "$t/home/Desktop" "$t/home/Downloads" \
+      "$t/home/Music" "$t/home/Videos" "$t/home/Pictures/Screenshots"
+  : >"$t/home/Music/keep.txt"
+  cat >"$t/home/.config/user-dirs.dirs" <<EOF
+XDG_DESKTOP_DIR="\$HOME/Desktop"
+XDG_DOCUMENTS_DIR="\$HOME/Documentos"
+XDG_DOWNLOAD_DIR="$t/media/Downloads"
+XDG_MUSIC_DIR="\$HOME/Musica"
+XDG_PICTURES_DIR="\$HOME/Imagens"
+XDG_VIDEOS_DIR="\$HOME/Videos"
+EOF
   sh "$SESSION_BIN" >/dev/null 2>&1
   wait_for "$t/stub/chrome.env" || true
-  for d in Desktop Documents Downloads Music Pictures Videos \
-      Pictures/Screenshots; do
-    if [ ! -d "$t/home/$d" ]; then
-      not_ok "test_shell_xdg_user_dirs" "missing ~/$d"
-      rm -rf "$t"; return
-    fi
-  done
-  ok "test_shell_xdg_user_dirs"
+  fail=""
+  [ -d "$t/home/Imagens/Screenshots" ] || fail="no Imagens/Screenshots"
+  [ -d "$t/home/Desktop" ] || fail="$fail referenced Desktop removed"
+  [ -d "$t/home/Videos" ] || fail="$fail referenced Videos removed"
+  [ ! -e "$t/home/Downloads" ] || fail="$fail unreferenced empty Downloads kept"
+  [ -f "$t/home/Music/keep.txt" ] || fail="$fail non-empty Music removed"
+  [ ! -e "$t/home/Pictures" ] || fail="$fail old Pictures/Screenshots kept"
+  [ ! -e "$t/home/Documents" ] && [ ! -e "$t/home/Documentos" ] \
+    || fail="$fail Documents/Documentos created"
+  if [ -n "$fail" ]; then
+    not_ok "test_shell_xdg_user_dirs" "$fail"
+    rm -rf "$t"; return
+  fi
+  # Cleanup is one-time: a later empty unreferenced folder survives.
+  mkdir -p "$t/home/Downloads"
+  rm -f "$t/stub/chrome.env"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  if [ -d "$t/home/Downloads" ]; then
+    ok "test_shell_xdg_user_dirs"
+  else
+    not_ok "test_shell_xdg_user_dirs" "cleanup ran twice"
+  fi
   rm -rf "$t"
 }
 
 test_shell_xdg_user_dirs
+
+test_shell_xdg_user_dirs_update() {
+  # No user-dirs.dirs: the distro's xdg-user-dirs-update creates it
+  # (localized by LANG); Screenshots then follows the new pictures dir.
+  t=$(new_tmp xdgdirsupdate); live_env "$t"
+  unset CROS_ENABLE_LOCAL_ACCOUNTS
+  cat >"$t/stub/xdg-user-dirs-update" <<'EOF'
+#!/bin/sh
+printf 'called\n' >"${CROS_STUB_OUT:?}/update.called"
+mkdir -p "${XDG_CONFIG_HOME:?}/" "$HOME/Imagens"
+printf 'XDG_PICTURES_DIR="$HOME/Imagens"\n' >"$XDG_CONFIG_HOME/user-dirs.dirs"
+EOF
+  chmod +x "$t/stub/xdg-user-dirs-update"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  if [ -e "$t/stub/update.called" ] \
+      && [ -d "$t/home/Imagens/Screenshots" ] \
+      && [ ! -e "$t/home/Pictures" ] && [ ! -e "$t/home/Desktop" ]; then
+    ok "test_shell_xdg_user_dirs_update"
+  else
+    not_ok "test_shell_xdg_user_dirs_update" \
+      "called=$([ -e "$t/stub/update.called" ] && echo y || echo n) \
+shots=$([ -d "$t/home/Imagens/Screenshots" ] && echo y || echo n)"
+  fi
+  rm -rf "$t"
+}
+
+test_shell_xdg_user_dirs_update
+
+test_shell_xdg_user_dirs_absent() {
+  # Neither user-dirs.dirs nor xdg-user-dirs-update: create nothing.
+  t=$(new_tmp xdgdirsabsent); live_env "$t"
+  unset CROS_ENABLE_LOCAL_ACCOUNTS
+  mkdir -p "$t/home/Music"
+  PATH=$(fake_path_no_managers "$t" xdg-user-dirs-update); export PATH
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  fail=""
+  [ ! -e "$t/home/.config/user-dirs.dirs" ] || fail="user-dirs.dirs created"
+  [ ! -e "$t/home/Pictures" ] || fail="$fail Pictures created"
+  [ ! -e "$t/home/Desktop" ] || fail="$fail Desktop created"
+  [ ! -e "$t/home/Music" ] || fail="$fail unreferenced empty Music kept"
+  if [ -n "$fail" ]; then
+    not_ok "test_shell_xdg_user_dirs_absent" "$fail"
+  else
+    ok "test_shell_xdg_user_dirs_absent"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_shell_xdg_user_dirs_absent
+
+test_shell_xdg_user_dirs_dry_run() {
+  # Dry runs are pure: no Screenshots creation, no cleanup.
+  t=$(new_tmp xdgdirsdry); shell_lang_env "$t"
+  mkdir -p "$t/home/.config" "$t/home/Music"
+  printf 'XDG_PICTURES_DIR="$HOME/Imagens"\n' \
+    >"$t/home/.config/user-dirs.dirs"
+  sh "$SHELL_BIN" >/dev/null 2>&1
+  if [ ! -e "$t/home/Imagens" ] && [ -d "$t/home/Music" ]; then
+    ok "test_shell_xdg_user_dirs_dry_run"
+  else
+    not_ok "test_shell_xdg_user_dirs_dry_run" "dry run touched the home dir"
+  fi
+  rm -rf "$t"
+}
+
+test_shell_xdg_user_dirs_dry_run
+
+test_shell_cros_components_pinned() {
+  # The stock (pre-Jellybean) Files UI is pinned in every session.
+  t=$(new_tmp croscomp); shell_lang_env "$t"
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"<--disable-features=CrosComponents>"*) : ;;
+    *) not_ok "test_shell_cros_components_pinned" "no pin: $cmd"; rm -rf "$t"; return ;;
+  esac
+  CROS_DISABLE_FEATURES="FooBar"; export CROS_DISABLE_FEATURES
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"<--disable-features=CrosComponents,FooBar>"*) : ;;
+    *) not_ok "test_shell_cros_components_pinned" "pin+env lost: $cmd"; rm -rf "$t"; return ;;
+  esac
+  ok "test_shell_cros_components_pinned"
+  rm -rf "$t"
+}
+
+test_shell_cros_components_pinned
 
 # pipewire_stub <dir> <name>: fake audio daemon: records env, then sleeps
 # so the supervisor's kill-by-PID is real (dies on TERM).

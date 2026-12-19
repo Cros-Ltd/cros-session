@@ -209,13 +209,76 @@ set -- \
   --enable-wayland-server --ash-enable-wayland-server \
   "--wayland-server-socket=$EXO_WAYLAND_DISPLAY" "$@"
 
+# --- XDG user dirs ------------------------------------------------------
+# The user's folders are whatever ~/.config/user-dirs.dirs says (the distro
+# owns it; paths may point outside $HOME, e.g. /media/sd/Downloads). This
+# launcher never invents English folder names: when user-dirs.dirs is
+# missing it asks xdg-user-dirs-update to create it (localized by LANG) if
+# the distro ships that binary, and otherwise creates nothing. The one
+# folder Cros itself needs is Screenshots inside XDG_PICTURES_DIR, where
+# the Ash capture default (cros/0022) already saves. Files' MyFiles ($HOME)
+# and Downloads resolution is browser-side and reads the same file.
+
+# cros_xdg_dir <KEY>: print the resolved value of KEY from user-dirs.dirs
+# ("" when the file or the key is absent). "$HOME/..." expands to $HOME.
+cros_xdg_dir() {
+  _f="${XDG_CONFIG_HOME}/user-dirs.dirs"
+  [ -r "$_f" ] || return 0
+  _v=$(sed -n "s/^$1=\"\\([^\"]*\\)\"$/\\1/p" "$_f" 2>/dev/null | head -n 1)
+  case "$_v" in
+    '$HOME') printf '%s' "$HOME" ;;
+    '$HOME/'*) printf '%s' "$HOME/${_v#\$HOME/}" ;;
+    *) printf '%s' "$_v" ;;
+  esac
+}
+
+cros_dir_is_empty() {
+  [ -d "$1" ] || return 0
+  [ -z "$(find "$1" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]
+}
+
+cros_setup_user_dirs() {
+  _dirs_file="${XDG_CONFIG_HOME}/user-dirs.dirs"
+  if [ ! -r "$_dirs_file" ] && command -v xdg-user-dirs-update >/dev/null 2>&1; then
+    xdg-user-dirs-update >/dev/null 2>&1 || true
+  fi
+  _pictures=$(cros_xdg_dir XDG_PICTURES_DIR)
+  if [ -n "$_pictures" ]; then
+    mkdir -p "$_pictures/Screenshots" 2>/dev/null || true
+  fi
+  # One-time cleanup of the English folders older Cros versions created
+  # unconditionally in $HOME: remove each of the six only when it is empty
+  # and user-dirs.dirs does not reference it. A marker makes it one-time,
+  # so folders the user creates later are never touched again.
+  _marker="${USER_DATA_DIR}/.xdg-user-dirs-cleanup-done"
+  [ -e "$_marker" ] && return 0
+  for _name in Desktop Documents Downloads Music Pictures Videos; do
+    _path="$HOME/$_name"
+    [ -d "$_path" ] || continue
+    _ref=0
+    for _key in XDG_DESKTOP_DIR XDG_DOCUMENTS_DIR XDG_DOWNLOAD_DIR \
+        XDG_MUSIC_DIR XDG_PICTURES_DIR XDG_VIDEOS_DIR; do
+      if [ "$(cros_xdg_dir "$_key")" = "$_path" ]; then
+        _ref=1
+        break
+      fi
+    done
+    [ "$_ref" = 1 ] && continue
+    if [ "$_name" = Pictures ] && [ -d "$_path/Screenshots" ] \
+        && cros_dir_is_empty "$_path/Screenshots"; then
+      rmdir "$_path/Screenshots" 2>/dev/null || true
+    fi
+    if cros_dir_is_empty "$_path"; then
+      rmdir "$_path" 2>/dev/null || true
+    fi
+  done
+  : >"$_marker" 2>/dev/null || true
+}
+
 if [ "${CROS_ENABLE_LOCAL_ACCOUNTS:-1}" = "1" ]; then
   set -- --cros-enable-local-accounts --disable-first-run-ui "$@"
   if [ "${CROS_SHELL_DRY_RUN:-0}" != "1" ]; then
-    for d in Desktop Documents Downloads Music Pictures Videos \
-        Pictures/Screenshots; do
-      mkdir -p "$HOME/$d" 2>/dev/null || true
-    done
+    cros_setup_user_dirs
   fi
 fi
 
@@ -266,9 +329,12 @@ if [ -n "${CROS_ENABLE_FEATURES:-}" ]; then
   ENABLED="$ENABLED,$CROS_ENABLE_FEATURES"
 fi
 set -- "--enable-features=$ENABLED" "$@"
-if [ -n "${CROS_DISABLE_FEATURES:-}" ]; then
-  set -- "--disable-features=$CROS_DISABLE_FEATURES" "$@"
-fi
+# CrosComponents stays off: it only swaps Files toolbar buttons to the
+# Jellybean variants, and the source default is already disabled — pin it
+# here so a variations/Finch seed can never flip the stock Files UI under
+# an existing profile. CROS_DISABLE_FEATURES appends to the pin.
+DISABLED="CrosComponents${CROS_DISABLE_FEATURES:+,$CROS_DISABLE_FEATURES}"
+set -- "--disable-features=$DISABLED" "$@"
 
 if [ -n "${CROS_CHROME_EXTRA_FLAGS:-}" ]; then
   # shellcheck disable=SC2086
