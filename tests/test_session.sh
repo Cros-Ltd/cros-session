@@ -106,6 +106,7 @@ EOF
 live_env() {
   # $1 = tmp dir
   unset CROS_SESSION_DRY_RUN CROS_OZONE_PLATFORM CROS_SHELL_ONLY CROS_XWAYLAND
+  unset CROS_SHELL_DRY_RUN
   unset CROS_NESTED_DRY_RUN CROS_NESTED_BUS_NAME CROS_SESSION_BIN
   unset CROS_ASH_POLKIT_AGENT CROS_THEME_MODE CROS_EXO_SOCKET_TIMEOUT
   unset CROS_FIRST_BOOT CROS_LOGIN_USER CROS_LOGIN_MANAGER
@@ -543,11 +544,18 @@ test_oobe_skipped_on_installed_system() {
   case "$args" in
     *"--login-user="*) not_ok "test_oobe_skipped_on_installed_system" "first boot passes --login-user: $args"; rm -rf "$t"; return ;;
   esac
-  if [ -e "$t/data-firstboot/.oobe_completed" ] \
-      || [ -e "$t/data-firstboot/Local State" ]; then
-    not_ok "test_oobe_skipped_on_installed_system" "first boot seeded OOBE state"
+  if [ -e "$t/data-firstboot/.oobe_completed" ]; then
+    not_ok "test_oobe_skipped_on_installed_system" "first boot seeded OOBE completion"
     rm -rf "$t"; return
   fi
+  # A locale-only Local State is fine (initial app locale seed); OOBE
+  # completion and account registration must stay absent.
+  state=$(cat "$t/data-firstboot/Local State" 2>/dev/null)
+  case "$state" in
+    *'OobeComplete'*|*'LoggedInUsers'*)
+      not_ok "test_oobe_skipped_on_installed_system" "first boot seeded OOBE state: $state"
+      rm -rf "$t"; return ;;
+  esac
   ok "test_oobe_skipped_on_installed_system"
   rm -rf "$t"
 }
@@ -803,6 +811,168 @@ test_portal_conf_routes_to_backend
 test_nested_dry_run
 test_nested_starts_bus_and_supervises
 test_nested_defaults_to_wayland
+
+# shell_lang_env: live_env plus a clean locale slate for cros-shell runs.
+shell_lang_env() {
+  live_env "$1"
+  unset CROS_LANG LC_ALL LC_MESSAGES LANG LANGUAGE
+  CROS_SHELL_DRY_RUN=1; export CROS_SHELL_DRY_RUN
+}
+
+# dry_lang: run cros-shell dry, print the chrome_command line.
+dry_lang() {
+  LANG="${LANG:-}" LC_ALL="${LC_ALL:-}" LC_MESSAGES="${LC_MESSAGES:-}" \
+    sh "$SHELL_BIN" 2>/dev/null | sed -n 's/^chrome_command=//p'
+}
+
+test_shell_lang_from_env_first_run() {
+  t=$(new_tmp langfirst); shell_lang_env "$t"
+  LANG="pt_BR.UTF-8"; export LANG
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"<--lang=pt-BR>"*) : ;;
+    *) not_ok "test_shell_lang_from_env_first_run" "no --lang=pt-BR: $cmd"; rm -rf "$t"; return ;;
+  esac
+  pref=$(python3 -c 'import json;print(json.load(open("'"$t"'/data/Local State"))["intl"]["app_locale"])' 2>/dev/null)
+  marker=$(cat "$t/userconf/seeded_locale" 2>/dev/null)
+  if [ "$pref" = "pt-BR" ] && [ "$marker" = "pt-BR" ]; then
+    ok "test_shell_lang_from_env_first_run"
+  else
+    not_ok "test_shell_lang_from_env_first_run" "pref=$pref marker=$marker"
+  fi
+  rm -rf "$t"
+}
+
+test_shell_lang_message_precedence() {
+  t=$(new_tmp langprec); shell_lang_env "$t"
+  LANG="en_US.UTF-8"; LC_MESSAGES="pt_BR.UTF-8"; export LANG LC_MESSAGES
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"<--lang=pt-BR>"*) : ;;
+    *) not_ok "test_shell_lang_message_precedence" "LC_MESSAGES lost: $cmd"; rm -rf "$t"; return ;;
+  esac
+  LC_ALL="C"; export LC_ALL
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"--lang="*) not_ok "test_shell_lang_message_precedence" "LC_ALL=C still passes --lang: $cmd" ;;
+    *) ok "test_shell_lang_message_precedence" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_shell_lang_skips_c_and_empty() {
+  t=$(new_tmp langc); shell_lang_env "$t"
+  LANG="C"; export LANG
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"--lang="*) not_ok "test_shell_lang_skips_c_and_empty" "LANG=C passes --lang: $cmd"; rm -rf "$t"; return ;;
+  esac
+  [ -e "$t/data/Local State" ] && { not_ok "test_shell_lang_skips_c_and_empty" "LANG=C seeded Local State"; rm -rf "$t"; return; }
+  unset LANG
+  cmd=$(sh "$SHELL_BIN" 2>/dev/null | sed -n 's/^chrome_command=//p')
+  case "$cmd" in
+    *"--lang="*) not_ok "test_shell_lang_skips_c_and_empty" "unset LANG passes --lang: $cmd" ;;
+    *) ok "test_shell_lang_skips_c_and_empty" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_shell_lang_keeps_in_ui_choice() {
+  t=$(new_tmp langui); shell_lang_env "$t"
+  mkdir -p "$t/data"
+  printf '{"intl":{"app_locale":"pt-BR"}}' >"$t/data/Local State"
+  printf 'en-US' >"$t/userconf/seeded_locale"
+  LANG="en_US.UTF-8"; export LANG
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"--lang="*) not_ok "test_shell_lang_keeps_in_ui_choice" "in-UI choice overridden: $cmd"; rm -rf "$t"; return ;;
+  esac
+  pref=$(python3 -c 'import json;print(json.load(open("'"$t"'/data/Local State"))["intl"]["app_locale"])')
+  if [ "$pref" = "pt-BR" ]; then
+    ok "test_shell_lang_keeps_in_ui_choice"
+  else
+    not_ok "test_shell_lang_keeps_in_ui_choice" "pref clobbered: $pref"
+  fi
+  rm -rf "$t"
+}
+
+test_shell_lang_reseeds_on_system_change() {
+  t=$(new_tmp langreseed); shell_lang_env "$t"
+  mkdir -p "$t/data"
+  printf '{"intl":{"app_locale":"en-US"}}' >"$t/data/Local State"
+  printf 'en-US' >"$t/userconf/seeded_locale"
+  LANG="pt_BR.UTF-8"; export LANG
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"<--lang=pt-BR>"*) : ;;
+    *) not_ok "test_shell_lang_reseeds_on_system_change" "system change ignored: $cmd"; rm -rf "$t"; return ;;
+  esac
+  pref=$(python3 -c 'import json;print(json.load(open("'"$t"'/data/Local State"))["intl"]["app_locale"])')
+  marker=$(cat "$t/userconf/seeded_locale")
+  if [ "$pref" = "pt-BR" ] && [ "$marker" = "pt-BR" ]; then
+    ok "test_shell_lang_reseeds_on_system_change"
+  else
+    not_ok "test_shell_lang_reseeds_on_system_change" "pref=$pref marker=$marker"
+  fi
+  rm -rf "$t"
+}
+
+test_shell_lang_explicit_wins() {
+  t=$(new_tmp langexplicit); shell_lang_env "$t"
+  LANG="pt_BR.UTF-8"; CROS_LANG="fr-FR"; export LANG CROS_LANG
+  cmd=$(dry_lang)
+  case "$cmd" in
+    *"<--lang=fr-FR>"*) ok "test_shell_lang_explicit_wins" ;;
+    *) not_ok "test_shell_lang_explicit_wins" "CROS_LANG lost: $cmd" ;;
+  esac
+  rm -rf "$t"
+}
+
+test_shell_lang_from_env_first_run
+test_shell_lang_message_precedence
+test_shell_lang_skips_c_and_empty
+test_shell_lang_keeps_in_ui_choice
+test_shell_lang_reseeds_on_system_change
+test_shell_lang_explicit_wins
+
+# stub_chrome_twice <dir>: first launch exits 0 (a restart), the second
+# records the relaunch and stops the session supervisor.
+stub_chrome_twice() {
+  cat >"$1/chrome" <<'EOF'
+#!/bin/sh
+out="${CROS_STUB_OUT:?}"
+count_file="$out/chrome.count"
+n=0
+[ -f "$count_file" ] && n=$(cat "$count_file")
+n=$((n + 1))
+printf '%s' "$n" >"$count_file"
+if [ "$n" -ge 2 ]; then
+  printf 'relaunched\n' >"$out/chrome.relaunched"
+  kill -TERM "$PPID" 2>/dev/null
+fi
+exit 0
+EOF
+  chmod +x "$1/chrome"
+}
+
+test_session_relaunches_after_exit() {
+  t=$(new_tmp relaunch)
+  live_env "$t"
+  stub_chrome_twice "$t/stub"
+  # Default supervision: relaunch whatever exit chrome reports.
+  unset CROS_SESSION_ON_EXIT
+  CROS_RESTART_DELAY=0; export CROS_RESTART_DELAY
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  if [ -f "$t/stub/chrome.relaunched" ]; then
+    ok "test_session_relaunches_after_exit"
+  else
+    not_ok "test_session_relaunches_after_exit" \
+      "chrome ran $(cat "$t/stub/chrome.count" 2>/dev/null || echo 0)x, want 2"
+  fi
+  rm -rf "$t"
+}
+
+test_session_relaunches_after_exit
 
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
