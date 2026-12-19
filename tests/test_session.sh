@@ -1202,6 +1202,19 @@ test_audio_ensured() {
 
 test_audio_ensured
 
+test_no_browser_scheme_handler() {
+  # Cros ships no browser: no .desktop may claim http(s), or
+  # cros-open-url -> xdg-open would loop back into Cros.
+  if grep -r "x-scheme-handler/http" "$REPO_ROOT/data/applications/" \
+      2>/dev/null; then
+    not_ok "test_no_browser_scheme_handler" "a .desktop claims http(s)"
+  else
+    ok "test_no_browser_scheme_handler"
+  fi
+}
+
+test_no_browser_scheme_handler
+
 test_shell_xdg_user_dirs() {
   t=$(new_tmp xdgdirs); live_env "$t"
   unset CROS_ENABLE_LOCAL_ACCOUNTS

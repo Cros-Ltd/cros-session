@@ -45,8 +45,10 @@ install_data('data/50-cros-environment.conf',
 install_data('data/cros-lock.pam',
   install_dir: sysconfdir / 'pam.d',
   rename: 'cros-lock')
-install_data('data/applications/cros-browser.desktop',
-  'data/applications/cros-files.desktop',
+# No browser entry: Cros ships no browser of its own, and a .desktop
+# claiming http(s) would loop cros-open-url back into itself through
+# xdg-open. Links open in the distro default browser.
+install_data('data/applications/cros-files.desktop',
   install_dir: datadir / 'applications')
 install_data('data/cros-Xresources',
   install_dir: datadir / 'cros',
