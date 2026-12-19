@@ -168,7 +168,12 @@ if [ -n "${CROS_DEFAULT_WALLPAPER:-}" ]; then
   fi
 fi
 
-ENABLED="AudioFocusEnforcement"
+# LibinputHandleTouchpad: the evdev stack is built with use_libinput=true and
+# without the ChromeOS gestures daemon, so every touchpad must go through
+# the LibInputEventConverter. EventDeviceInfo::UseLibinput() only returns
+# true for all touchpads when this feature is overridden on, otherwise a
+# normal multitouch pad falls back to EventConverterEvdevImpl and stays dead.
+ENABLED="AudioFocusEnforcement,LibinputHandleTouchpad"
 if [ -n "${CROS_ENABLE_FEATURES:-}" ]; then
   ENABLED="$ENABLED,$CROS_ENABLE_FEATURES"
 fi

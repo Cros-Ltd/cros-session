@@ -21,7 +21,7 @@ Precedence: environment > `~/.config/cros/*.conf` > `/etc/cros/features.conf`
 | `CROS_SOFTWARE_RENDERING` | `0` | SwiftShader flags (session sets this) |
 | `CROS_ASH_HOST_WINDOW_BOUNDS` | unset | e.g. `1366x768` (nested) |
 | `CROS_DEFAULT_WALLPAPER` | unset | path, must be readable |
-| `CROS_ENABLE_FEATURES` | unset | appended to `--enable-features` |
+| `CROS_ENABLE_FEATURES` | unset | appended to `--enable-features` (default `AudioFocusEnforcement,LibinputHandleTouchpad`) |
 | `CROS_DISABLE_FEATURES` | unset | passed as `--disable-features` |
 | `CROS_CHROME_EXTRA_FLAGS` | unset | appended last, space separated |
 | `CROS_SHELL_DRY_RUN` | `0` | print `chrome_command=`, start nothing |

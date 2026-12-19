@@ -215,7 +215,8 @@ test_launcher_flags() {
   args=$(sed -n '1p' "$t/stub/chrome.env" 2>/dev/null)
   for want in "--login-manager" "--cros-enable-local-accounts" \
       "--disable-first-run-ui" "--cros-disable-arc-features" \
-      "--cros-use-floss-stubs" "--enable-wayland-server"; do
+      "--cros-use-floss-stubs" "--enable-wayland-server" \
+      "LibinputHandleTouchpad"; do
     case "$args" in
       *"$want"*) : ;;
       *) not_ok "test_launcher_flags" "missing $want: $args"; rm -rf "$t"; return ;;
