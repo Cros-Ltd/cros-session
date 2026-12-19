@@ -64,6 +64,7 @@ out="${CROS_STUB_OUT:?}"
   for v in CROS_HOST_APP_X11_DISPLAY DISPLAY WAYLAND_DISPLAY \
       XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
       GTK_THEME QT_QPA_PLATFORMTHEME XDG_CONFIG_DIRS XDG_DATA_DIRS \
+      XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT \
       DBUS_SESSION_BUS_ADDRESS; do
     eval "printf '%s=%s\n' \"$v\" \"\${$v-(unset)}\""
   done
@@ -973,6 +974,117 @@ test_session_relaunches_after_exit() {
 }
 
 test_session_relaunches_after_exit
+
+# xkb_env: live_env with deterministic keymap inputs (no localectl, fake
+# vconsole/rc.conf/symbols, clean XKB slate).
+xkb_env() {
+  live_env "$1"
+  syspath=$(fake_path_no_managers "$1" localectl)
+  PATH="$1/stub:$syspath"; export PATH
+  unset CROS_XKB_LAYOUT CROS_XKB_VARIANT XKB_DEFAULT_LAYOUT XKB_DEFAULT_VARIANT
+  unset LC_ALL LC_MESSAGES LANG
+  mkdir -p "$1/symbols"
+  for layout in us br es de fr it gb ru pt cz pl be ca ch no se fi dk; do
+    : >>"$1/symbols/$layout"
+  done
+  CROS_VCONSOLE_CONF="$1/vconsole.conf"; export CROS_VCONSOLE_CONF
+  CROS_RCCONF="$1/rc.conf"; export CROS_RCCONF
+  CROS_XKB_SYMBOLS_DIR="$1/symbols"; export CROS_XKB_SYMBOLS_DIR
+}
+
+test_xkb_from_vconsole() {
+  t=$(new_tmp xkbvc); xkb_env "$t"
+  printf 'KEYMAP="br-abnt2"\n' >"$t/vconsole.conf"
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  case "$out" in
+    *"xkb_layout=br"*) : ;;
+    *) not_ok "test_xkb_from_vconsole" "plan lacks xkb_layout=br: $out"; PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return ;;
+  esac
+  case "$out" in
+    *"xkb_ime=xkb:br::por"*) : ;;
+    *) not_ok "test_xkb_from_vconsole" "plan lacks br IME: $out"; PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return ;;
+  esac
+  CROS_SESSION_DRY_RUN=0; export CROS_SESSION_DRY_RUN
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  layout=$(sed -n 's/^XKB_DEFAULT_LAYOUT=//p' "$t/stub/chrome.env" 2>/dev/null)
+  [ "$layout" = "br" ] || { not_ok "test_xkb_from_vconsole" "chrome env layout=$layout"; PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return; }
+  account="$(id -un)@local.cros"
+  hash=$(printf '%s' "$account" | sha256sum | cut -d' ' -f1)
+  current=$(python3 -c 'import json;print(json.load(open("'"$t"'/data/u-'"$hash"'/Preferences"))["settings"]["language"]["current_input_method"])' 2>/dev/null)
+  [ "$current" = "xkb:br::por" ] || { not_ok "test_xkb_from_vconsole" "IME seed=$current"; PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return; }
+  ok "test_xkb_from_vconsole"
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_xkb_explicit_wins() {
+  t=$(new_tmp xkbexp); xkb_env "$t"
+  printf 'KEYMAP="br-abnt2"\n' >"$t/vconsole.conf"
+  CROS_XKB_LAYOUT="de"; export CROS_XKB_LAYOUT
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  case "$out" in
+    *"xkb_layout=de"*|*"xkb_ime=xkb:de::ger"*) ok "test_xkb_explicit_wins" ;;
+    *) not_ok "test_xkb_explicit_wins" "CROS_XKB_LAYOUT lost: $out" ;;
+  esac
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_xkb_lang_fallback() {
+  t=$(new_tmp xkblang); xkb_env "$t"
+  LANG="es_ES.UTF-8"; export LANG
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  case "$out" in
+    *"xkb_layout=es"*|*"xkb_ime=xkb:es::spa"*) ok "test_xkb_lang_fallback" ;;
+    *) not_ok "test_xkb_lang_fallback" "LANG fallback lost: $out" ;;
+  esac
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_xkb_keeps_user_ime() {
+  t=$(new_tmp xkbuser); xkb_env "$t"
+  printf 'KEYMAP="br-abnt2"\n' >"$t/vconsole.conf"
+  account="$(id -un)@local.cros"
+  hash=$(printf '%s' "$account" | sha256sum | cut -d' ' -f1)
+  mkdir -p "$t/data/u-$hash"
+  printf '{"settings":{"language":{"current_input_method":"xkb:us::eng"}}}' \
+    >"$t/data/u-$hash/Preferences"
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  current=$(python3 -c 'import json;print(json.load(open("'"$t"'/data/u-'"$hash"'/Preferences"))["settings"]["language"]["current_input_method"])')
+  if [ "$current" = "xkb:us::eng" ]; then
+    ok "test_xkb_keeps_user_ime"
+  else
+    not_ok "test_xkb_keeps_user_ime" "user IME clobbered: $current"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_xkb_unknown_layout_skips_seed() {
+  t=$(new_tmp xkbunknown); xkb_env "$t"
+  printf 'KEYMAP="xx-bogus"\n' >"$t/vconsole.conf"
+  LANG="C"; export LANG
+  CROS_SESSION_DRY_RUN=1; export CROS_SESSION_DRY_RUN
+  out=$(sh "$SESSION_BIN" 2>/dev/null)
+  case "$out" in
+    *"xkb_ime="*) not_ok "test_xkb_unknown_layout_skips_seed" "bogus layout seeded IME: $out" ;;
+    *) ok "test_xkb_unknown_layout_skips_seed" ;;
+  esac
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_xkb_from_vconsole
+test_xkb_explicit_wins
+test_xkb_lang_fallback
+test_xkb_keeps_user_ime
+test_xkb_unknown_layout_skips_seed
 
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"

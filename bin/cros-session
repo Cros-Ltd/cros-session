@@ -230,6 +230,218 @@ cros_ping_session_manager() {
   return 0
 }
 
+# Keyboard: Ash takes its XKB layout from the active input method, so the
+# session reads the system keymap, exports it for native apps
+# (XKB_DEFAULT_LAYOUT/VARIANT), and seeds the matching input method as the
+# profile default on first run. Sources, first win:
+#   CROS_XKB_LAYOUT[/VARIANT] > XKB_DEFAULT_LAYOUT[/VARIANT] >
+#   /etc/vconsole.conf KEYMAP > /etc/rc.conf KEYMAP > localectl >
+#   the language prefix of LANG.
+# Test overrides: CROS_VCONSOLE_CONF, CROS_RCCONF, CROS_XKB_SYMBOLS_DIR.
+cros_keymap_file() {
+  [ -r "$1" ] || return 1
+  sed -n 's/^[[:space:]]*KEYMAP[[:space:]]*=[[:space:]]*["'"'"']\?\([^"'"'"'#]*\)["'"'"']\?.*/\1/p' "$1" \
+    | tail -n 1
+}
+
+cros_vconsole_to_xkb() {
+  # $1 = vconsole keymap; prints "layout|variant" (variant may be empty).
+  case "$1" in
+    br-abnt2|br-abnt) printf 'br|' ;;
+    us) printf 'us|' ;;
+    us-acentos) printf 'us|intl' ;;
+    dvorak) printf 'us|dvorak' ;;
+    colemak) printf 'us|colemak' ;;
+    es) printf 'es|' ;;
+    de|de-latin1) printf 'de|' ;;
+    de-latin1-nodeadkeys) printf 'de|nodeadkeys' ;;
+    fr|fr-latin9|fr-latin1) printf 'fr|' ;;
+    fr-bepo|bepo) printf 'fr|bepo' ;;
+    it) printf 'it|' ;;
+    uk) printf 'gb|' ;;
+    ru|ru-cp1251|ru-ms) printf 'ru|' ;;
+    pt-latin1|pt-latin9) printf 'pt|' ;;
+    cz|cz-latincz) printf 'cz|' ;;
+    pl) printf 'pl|' ;;
+    cf) printf 'ca|multix' ;;
+    sg) printf 'ch|' ;;
+    fr_CH*|fr_CH) printf 'ch|fr' ;;
+    be|be-latin1) printf 'be|' ;;
+    no|no-latin1) printf 'no|' ;;
+    se|se-latin1) printf 'se|' ;;
+    fi|fi-latin1) printf 'fi|' ;;
+    dk|dk-latin1) printf 'dk|' ;;
+    nl) printf 'us|intl' ;;
+    "")
+      return 1 ;;
+    *)
+      # ll or ll-anything with real XKB symbols behind it (de-latin1,
+      # es-cp850, ...); unknown maps fall through to the LANG guess.
+      prefix=$(printf '%s' "$1" | sed -n 's/^\([a-z][a-z]\)\(-.*\)\{0,1\}$/\1/p')
+      case "$prefix" in
+        uk) prefix="gb" ;;
+        nl) printf 'us|intl'; return 0 ;;
+      esac
+      [ -n "$prefix" ] || return 1
+      symbols="${CROS_XKB_SYMBOLS_DIR:-/usr/share/X11/xkb/symbols}"
+      [ -e "$symbols/$prefix" ] || return 1
+      printf '%s|' "$prefix"
+      ;;
+  esac
+}
+
+cros_localectl_xkb() {
+  command -v localectl >/dev/null 2>&1 || return 1
+  out=$(localectl status 2>/dev/null) || return 1
+  layout=$(printf '%s' "$out" | sed -n 's/.*X11 Layout:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)
+  [ -n "$layout" ] || return 1
+  variant=$(printf '%s' "$out" | sed -n 's/.*X11 Variant:[[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n 1)
+  [ "$variant" = "(null)" ] && variant=""
+  [ "$variant" = "n/a" ] && variant=""
+  printf '%s|%s' "$layout" "${variant:-}"
+}
+
+cros_lang_to_xkb() {
+  # $1 = LANG value; prints "layout|" for a known language prefix.
+  prefix=$(printf '%s' "$1" | sed -n 's/^\([A-Za-z][A-Za-z]\)\(_.*\)\{0,1\}$/\1/p' | tr 'A-Z' 'a-z')
+  case "$prefix" in
+    pt)
+      case "$1" in pt_BR*|pt-br*) printf 'br|' ;; *) printf 'pt|' ;; esac ;;
+    en) printf 'us|' ;;
+    es) printf 'es|' ;;
+    de) printf 'de|' ;;
+    fr) printf 'fr|' ;;
+    it) printf 'it|' ;;
+    ru) printf 'ru|' ;;
+    ja) printf 'jp|' ;;
+    nl) printf 'us|intl' ;;
+    *) return 1 ;;
+  esac
+}
+
+cros_ime_for_xkb() {
+  # $1 = layout, $2 = variant; prints the input method id for the pair.
+  # Canonical ids come from chrome's xkb_manifest.json (first id per
+  # layout string); Dutch keeps its us-intl engine.
+  lang_prefix=$(printf '%s' "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" \
+    | sed -n 's/^\([A-Za-z][A-Za-z]\).*/\1/p' | tr 'A-Z' 'a-z')
+  if [ "$lang_prefix" = "nl" ]; then
+    case "$1" in
+      us) printf 'xkb:us:intl:nld'; return 0 ;;
+    esac
+  fi
+  # "-" marks an empty variant (empty alternatives are a syntax error);
+  # "/" separates (a "|" would read as alternation in a pattern).
+  case "$1/${2:--}" in
+    us/-) printf 'xkb:us::eng' ;;
+    us/intl) printf 'xkb:us:intl:eng' ;;
+    us/dvorak) printf 'xkb:us:dvorak:eng' ;;
+    us/colemak) printf 'xkb:us:colemak:eng' ;;
+    br/-) printf 'xkb:br::por' ;;
+    es/-) printf 'xkb:es::spa' ;;
+    de/-) printf 'xkb:de::ger' ;;
+    de/nodeadkeys) printf 'xkb:de::ger' ;;
+    fr/-) printf 'xkb:fr::fra' ;;
+    fr/bepo) printf 'xkb:fr:bepo:fra' ;;
+    it/-) printf 'xkb:it::ita' ;;
+    gb/-) printf 'xkb:gb:extd:eng' ;;
+    ru/-) printf 'xkb:ru::rus' ;;
+    pt/-) printf 'xkb:pt::por' ;;
+    cz/-) printf 'xkb:cz::cze' ;;
+    pl/-) printf 'xkb:pl::pol' ;;
+    be/-) printf 'xkb:be::nld' ;;
+    ca/-) printf 'xkb:ca::fra' ;;
+    ca/multix) printf 'xkb:ca:multix:fra' ;;
+    ch/-) printf 'xkb:ch::ger' ;;
+    ch/fr) printf 'xkb:ch:fr:fra' ;;
+    no/-) printf 'xkb:no::nob' ;;
+    se/-) printf 'xkb:se::swe' ;;
+    fi/-) printf 'xkb:fi::fin' ;;
+    dk/-) printf 'xkb:dk::dan' ;;
+    jp/-) printf 'xkb:jp::jpn' ;;
+    *) return 1 ;;
+  esac
+}
+
+# $1 = user-data dir, $2 = profile hash, $3 = input method id. Seeds the
+# profile default on first run only: an existing current_input_method
+# (the user's own choice) is never touched.
+cros_seed_input_method() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  prefs="$1/u-$2/Preferences"
+  [ -n "$2" ] || return 0
+  mkdir -p "$1/u-$2" 2>/dev/null || return 0
+  CROS_SEED_PREFS="$prefs" CROS_SEED_IME="$3" python3 - <<'EOF' || \
+    echo "cros-session: input method seed failed; layout stays default." >&2
+import json, os
+path = os.environ["CROS_SEED_PREFS"]
+ime = os.environ["CROS_SEED_IME"]
+try:
+    with open(path, encoding="utf-8") as handle:
+        prefs = json.load(handle)
+except (OSError, ValueError):
+    prefs = {}
+if not isinstance(prefs, dict):
+    prefs = {}
+settings = prefs.get("settings")
+if not isinstance(settings, dict):
+    settings = {}
+    prefs["settings"] = settings
+language = settings.get("language")
+if not isinstance(language, dict):
+    language = {}
+    settings["language"] = language
+if not language.get("current_input_method"):
+    language["current_input_method"] = ime
+engines = str(language.get("preload_engines", ""))
+parts = [part for part in engines.split(",") if part]
+if ime not in parts:
+    parts.append(ime)
+    language["preload_engines"] = ",".join(parts)
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(prefs, handle)
+EOF
+}
+
+CROS_XKB_LAYOUT_RESOLVED=""
+CROS_XKB_VARIANT_RESOLVED=""
+CROS_XKB_IME=""
+_cros_xkb_pair=""
+if [ -n "${CROS_XKB_LAYOUT:-}" ]; then
+  _cros_xkb_pair="${CROS_XKB_LAYOUT}|${CROS_XKB_VARIANT:-}"
+elif [ -n "${XKB_DEFAULT_LAYOUT:-}" ]; then
+  _cros_xkb_pair="${XKB_DEFAULT_LAYOUT}|${XKB_DEFAULT_VARIANT:-}"
+else
+  for _cros_conf in "${CROS_VCONSOLE_CONF:-/etc/vconsole.conf}" \
+      "${CROS_RCCONF:-/etc/rc.conf}"; do
+    _cros_map=$(cros_keymap_file "$_cros_conf" 2>/dev/null) || continue
+    [ -n "$_cros_map" ] || continue
+    _cros_xkb_pair=$(cros_vconsole_to_xkb "$_cros_map" 2>/dev/null) && break
+    _cros_xkb_pair=""
+  done
+  if [ -z "$_cros_xkb_pair" ]; then
+    _cros_xkb_pair=$(cros_localectl_xkb 2>/dev/null) || _cros_xkb_pair=""
+  fi
+  if [ -z "$_cros_xkb_pair" ]; then
+    _cros_xkb_pair=$(cros_lang_to_xkb "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" \
+      2>/dev/null) || _cros_xkb_pair=""
+  fi
+fi
+if [ -n "$_cros_xkb_pair" ]; then
+  CROS_XKB_LAYOUT_RESOLVED=$(printf '%s' "$_cros_xkb_pair" | cut -d'|' -f1)
+  CROS_XKB_VARIANT_RESOLVED=$(printf '%s' "$_cros_xkb_pair" | cut -d'|' -f2)
+  if [ -z "${XKB_DEFAULT_LAYOUT:-}" ]; then
+    XKB_DEFAULT_LAYOUT="$CROS_XKB_LAYOUT_RESOLVED"
+    export XKB_DEFAULT_LAYOUT
+  fi
+  if [ -n "$CROS_XKB_VARIANT_RESOLVED" ] && [ -z "${XKB_DEFAULT_VARIANT:-}" ]; then
+    XKB_DEFAULT_VARIANT="$CROS_XKB_VARIANT_RESOLVED"
+    export XKB_DEFAULT_VARIANT
+  fi
+  CROS_XKB_IME=$(cros_ime_for_xkb "$CROS_XKB_LAYOUT_RESOLVED" \
+    "$CROS_XKB_VARIANT_RESOLVED" 2>/dev/null) || CROS_XKB_IME=""
+fi
+
 CROS_OOBE_STATE="full"
 CROS_LOGIN_HASH=""
 if [ "${CROS_FIRST_BOOT:-0}" != "1" ]; then
@@ -607,6 +819,12 @@ if [ "${CROS_SESSION_DRY_RUN:-0}" = "1" ]; then
   printf 'software_rendering=%s\n' "$CROS_SOFTWARE_RENDERING"
   printf 'shell_only=%s\n' "${CROS_SHELL_ONLY:-1}"
   printf 'oobe=%s\n' "$CROS_OOBE_STATE"
+  if [ -n "$CROS_XKB_LAYOUT_RESOLVED" ]; then
+    printf 'xkb_layout=%s\n' "$CROS_XKB_LAYOUT_RESOLVED"
+    [ -n "$CROS_XKB_VARIANT_RESOLVED" ] && \
+      printf 'xkb_variant=%s\n' "$CROS_XKB_VARIANT_RESOLVED"
+    [ -n "$CROS_XKB_IME" ] && printf 'xkb_ime=%s\n' "$CROS_XKB_IME"
+  fi
   if [ "$CROS_OOBE_STATE" = "direct" ]; then
     printf 'login_user=%s\n' "$CROS_LOGIN_USER"
   else
@@ -646,6 +864,10 @@ if [ "$CROS_OOBE_STATE" != "full" ]; then
   cros_seed_oobe_done "$CROS_USER_DATA_DIR" "$CROS_LOGIN_USER"
   if [ "$CROS_OOBE_STATE" = "direct" ]; then
     cros_ping_session_manager
+  fi
+  if [ "$CROS_OOBE_STATE" = "direct" ] && [ -n "$CROS_XKB_IME" ] \
+      && [ -n "$CROS_LOGIN_HASH" ]; then
+    cros_seed_input_method "$CROS_USER_DATA_DIR" "$CROS_LOGIN_HASH" "$CROS_XKB_IME"
   fi
 fi
 
