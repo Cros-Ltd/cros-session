@@ -1086,6 +1086,97 @@ test_xkb_lang_fallback
 test_xkb_keeps_user_ime
 test_xkb_unknown_layout_skips_seed
 
+# stub_xdg_open <dir>: recorder for xdg-open, exit 0.
+stub_xdg_open() {
+  cat >"$1/xdg-open" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${CROS_STUB_OUT:?}/xdg-open.called"
+exit 0
+EOF
+  chmod +x "$1/xdg-open"
+}
+
+# stub_dbus_send <dir>: recorder for dbus-send, exit 0.
+stub_dbus_send() {
+  cat >"$1/dbus-send" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${CROS_STUB_OUT:?}/dbus-send.called"
+exit 0
+EOF
+  chmod +x "$1/dbus-send"
+}
+
+test_open_url_http_uses_xdg_open() {
+  t=$(new_tmp openurl); live_env "$t"
+  stub_xdg_open "$t/stub"
+  stub_fail "$t/stub" "dbus-send"
+  CROS_STUB_OUT="$t/stub"; export CROS_STUB_OUT
+  HOME="$t/home" XDG_RUNTIME_DIR="$t/run"; export HOME XDG_RUNTIME_DIR
+  PATH="$t/stub:/run/current-system/sw/bin:/usr/bin:/bin"; export PATH
+  if ! sh "$REPO_ROOT/bin/cros-open-url" "https://example.com/x" >/dev/null 2>&1; then
+    not_ok "test_open_url_http_uses_xdg_open" "http URL exited nonzero"
+    PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return
+  fi
+  called=$(cat "$t/stub/xdg-open.called" 2>/dev/null)
+  if [ "$called" = "https://example.com/x" ] \
+      && [ ! -e "$t/stub/dbus-send.called" ]; then
+    ok "test_open_url_http_uses_xdg_open"
+  else
+    not_ok "test_open_url_http_uses_xdg_open" "xdg-open got: $called"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_open_url_file_uses_browser_service() {
+  t=$(new_tmp openfile); live_env "$t"
+  stub_dbus_send "$t/stub"
+  stub_fail "$t/stub" "xdg-open"
+  CROS_STUB_OUT="$t/stub"; export CROS_STUB_OUT
+  HOME="$t/home" XDG_RUNTIME_DIR="$t/run"; export HOME XDG_RUNTIME_DIR
+  PATH="$t/stub:/run/current-system/sw/bin:/usr/bin:/bin"; export PATH
+  touch "$t/home/page.html"
+  if ! sh "$REPO_ROOT/bin/cros-open-url" "$t/home/page.html" >/dev/null 2>&1; then
+    not_ok "test_open_url_file_uses_browser_service" "file exited nonzero"
+    PATH="$SYS_PATH"; export PATH; rm -rf "$t"; return
+  fi
+  if grep -q "org.cros.Browser.OpenURL" "$t/stub/dbus-send.called" 2>/dev/null \
+      && grep -q "file://" "$t/stub/dbus-send.called" 2>/dev/null \
+      && [ ! -e "$t/stub/xdg-open.called" ]; then
+    ok "test_open_url_file_uses_browser_service"
+  else
+    not_ok "test_open_url_file_uses_browser_service" \
+      "$(cat "$t/stub/dbus-send.called" 2>/dev/null)"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_open_url_missing_xdg_open_fails_loud() {
+  t=$(new_tmp opennoxdg); live_env "$t"
+  syspath=$(fake_path_no_managers "$t" xdg-open)
+  stub_dbus_send "$t/stub"
+  CROS_STUB_OUT="$t/stub"; export CROS_STUB_OUT
+  HOME="$t/home" XDG_RUNTIME_DIR="$t/run"; export HOME XDG_RUNTIME_DIR
+  PATH="$t/stub:$syspath"; export PATH
+  err=$(sh "$REPO_ROOT/bin/cros-open-url" "https://example.com/" 2>&1)
+  status=$?
+  if [ "$status" -ne 0 ] && [ ! -e "$t/stub/dbus-send.called" ]; then
+    case "$err" in
+      *"xdg-open"*) ok "test_open_url_missing_xdg_open_fails_loud" ;;
+      *) not_ok "test_open_url_missing_xdg_open_fails_loud" "stderr hid the cause: $err" ;;
+    esac
+  else
+    not_ok "test_open_url_missing_xdg_open_fails_loud" "status=$status, silently misrouted"
+  fi
+  PATH="$SYS_PATH"; export PATH
+  rm -rf "$t"
+}
+
+test_open_url_http_uses_xdg_open
+test_open_url_file_uses_browser_service
+test_open_url_missing_xdg_open_fails_loud
+
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

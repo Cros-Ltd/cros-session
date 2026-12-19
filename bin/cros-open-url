@@ -1,7 +1,8 @@
 #!/bin/sh
-# Opens web pages in the Cros browser: Ash opens them through org.cros.Browser
-# on the desktop's session bus. Only programs of the signed-in person can
-# reach that bus.
+# Opens web pages and files: http(s) links go to the distro's default
+# browser through xdg-open (Cros ships no browser of its own); local files
+# go to Ash through org.cros.Browser on the desktop's session bus. Only
+# programs of the signed-in person can reach that bus.
 #
 # Usage: cros-open-url URL-OR-FILE...
 set -eu
@@ -34,6 +35,15 @@ file_url() {
 status=0
 for arg in "$@"; do
   case "$arg" in
+    http://*|https://*|HTTP://*|HTTPS://*)
+      if ! command -v xdg-open >/dev/null 2>&1; then
+        printf 'cros-open-url: xdg-open is missing; cannot open %s\n' "$arg" >&2
+        status=1
+        continue
+      fi
+      xdg-open "$arg" || status=1
+      continue
+      ;;
     *://*) url="$arg" ;;
     /*) url=$(file_url "$arg") ;;
     *)
