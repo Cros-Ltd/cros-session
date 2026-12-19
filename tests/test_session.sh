@@ -1202,6 +1202,24 @@ test_audio_ensured() {
 
 test_audio_ensured
 
+test_shell_xdg_user_dirs() {
+  t=$(new_tmp xdgdirs); live_env "$t"
+  unset CROS_ENABLE_LOCAL_ACCOUNTS
+  sh "$SESSION_BIN" >/dev/null 2>&1
+  wait_for "$t/stub/chrome.env" || true
+  for d in Desktop Documents Downloads Music Pictures Videos \
+      Pictures/Screenshots; do
+    if [ ! -d "$t/home/$d" ]; then
+      not_ok "test_shell_xdg_user_dirs" "missing ~/$d"
+      rm -rf "$t"; return
+    fi
+  done
+  ok "test_shell_xdg_user_dirs"
+  rm -rf "$t"
+}
+
+test_shell_xdg_user_dirs
+
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

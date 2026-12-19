@@ -212,7 +212,8 @@ set -- \
 if [ "${CROS_ENABLE_LOCAL_ACCOUNTS:-1}" = "1" ]; then
   set -- --cros-enable-local-accounts --disable-first-run-ui "$@"
   if [ "${CROS_SHELL_DRY_RUN:-0}" != "1" ]; then
-    for d in Desktop Documents Downloads Music Pictures Videos; do
+    for d in Desktop Documents Downloads Music Pictures Videos \
+        Pictures/Screenshots; do
       mkdir -p "$HOME/$d" 2>/dev/null || true
     done
   fi
