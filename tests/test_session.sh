@@ -109,6 +109,9 @@ live_env() {
   unset CROS_SESSION_DRY_RUN CROS_OZONE_PLATFORM CROS_SHELL_ONLY CROS_XWAYLAND
   unset CROS_SHELL_DRY_RUN
   unset CROS_NESTED_DRY_RUN CROS_NESTED_BUS_NAME CROS_SESSION_BIN
+  unset CROS_NESTED_PRIVATE_RUNTIME CROS_NESTED_PIPEWIRE
+  unset CROS_NESTED_PIPEWIRE_TIMEOUT PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR
+  unset PULSE_SERVER
   unset CROS_ASH_POLKIT_AGENT CROS_THEME_MODE CROS_EXO_SOCKET_TIMEOUT
   unset CROS_FIRST_BOOT CROS_LOGIN_USER CROS_LOGIN_MANAGER
   unset CROS_POLKIT_AGENT CROS_X11_DISPLAY XDG_DATA_DIRS WAYLAND_DISPLAY
@@ -690,6 +693,15 @@ nested_stub_session() {
 out="${CROS_STUB_OUT:?}"
 {
   printf 'DBUS_SYSTEM_BUS_ADDRESS=%s\n' "${DBUS_SYSTEM_BUS_ADDRESS-(unset)}"
+  printf 'XDG_RUNTIME_DIR=%s\n' "${XDG_RUNTIME_DIR-(unset)}"
+  printf 'WAYLAND_DISPLAY=%s\n' "${WAYLAND_DISPLAY-(unset)}"
+  printf 'PIPEWIRE_REMOTE=%s\n' "${PIPEWIRE_REMOTE-(unset)}"
+  printf 'PULSE_SERVER=%s\n' "${PULSE_SERVER-(unset)}"
+  case "${WAYLAND_DISPLAY:-}" in
+    ""|/*) printf 'wayland_link=none\n' ;;
+    *) printf 'wayland_link=%s\n' \
+        "$(readlink "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" 2>/dev/null || echo none)" ;;
+  esac
   if [ -n "${DBUS_SYSTEM_BUS_ADDRESS:-}" ] \
       && dbus-send --system --print-reply --dest=org.freedesktop.DBus \
         /org/freedesktop/DBus org.freedesktop.DBus.Peer.Ping \
@@ -709,6 +721,7 @@ test_nested_dry_run() {
   live_env "$t"
   nested_stub_session "$t/stub"
   CROS_NESTED_DRY_RUN=1; export CROS_NESTED_DRY_RUN
+  CROS_NESTED_PRIVATE_RUNTIME=0; export CROS_NESTED_PRIVATE_RUNTIME
   CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
   out=$(sh "$REPO_ROOT/bin/cros-nested" --some-flag 2>/dev/null)
   case "$out" in
@@ -742,6 +755,7 @@ test_nested_starts_bus_and_supervises() {
   live_env "$t"
   nested_stub_session "$t/stub"
   CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  CROS_NESTED_PRIVATE_RUNTIME=0; export CROS_NESTED_PRIVATE_RUNTIME
   # Containers have no system bus at all, and chrome aborts on a NULL
   # system connection: nested must provide a live one and clean it up.
   sh "$REPO_ROOT/bin/cros-nested" >/dev/null 2>&1
@@ -1232,6 +1246,209 @@ test_shell_xdg_user_dirs() {
 }
 
 test_shell_xdg_user_dirs
+
+# pipewire_stub <dir> <name>: fake audio daemon: records env, then sleeps
+# so the supervisor's kill-by-PID is real (dies on TERM).
+pipewire_stub() {
+  cat >"$1/$2" <<'EOF'
+#!/bin/sh
+out="${CROS_STUB_OUT:?}"
+name=$(basename -- "$0")
+{
+  printf 'pid=%s\n' "$$"
+  printf 'XDG_RUNTIME_DIR=%s\n' "${XDG_RUNTIME_DIR-(unset)}"
+  printf 'WAYLAND_DISPLAY=%s\n' "${WAYLAND_DISPLAY-(unset)}"
+} >"$out/$name.pwenv"
+exec sleep 30
+EOF
+  chmod +x "$1/$2"
+}
+
+test_nested_private_runtime_dry_run() {
+  t=$(new_tmp nestprivdry)
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  pipewire_stub "$t/stub" "pipewire"
+  pipewire_stub "$t/stub" "wireplumber"
+  CROS_NESTED_DRY_RUN=1; export CROS_NESTED_DRY_RUN
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  WAYLAND_DISPLAY="wayland-9"; export WAYLAND_DISPLAY
+  PATH="$t/stub:/run/current-system/sw/bin:/usr/bin:/bin"; export PATH
+  before=$(ls -d /tmp/cros-nested-run-* 2>/dev/null | sort)
+  out=$(sh "$REPO_ROOT/bin/cros-nested" 2>/dev/null)
+  after=$(ls -d /tmp/cros-nested-run-* 2>/dev/null | sort)
+  PATH="$SYS_PATH"; export PATH
+  case "$out" in
+    *"runtime_mode=private"*) : ;;
+    *) not_ok "test_nested_private_runtime_dry_run" "private runtime not planned: $out"; rm -rf "$t"; return ;;
+  esac
+  case "$out" in
+    *"pipewire=would-start"*) : ;;
+    *) not_ok "test_nested_private_runtime_dry_run" "pipewire not planned: $out"; rm -rf "$t"; return ;;
+  esac
+  if [ "$before" != "$after" ]; then
+    not_ok "test_nested_private_runtime_dry_run" "dry run created a runtime dir"
+    rm -rf "$t"; return
+  fi
+  ok "test_nested_private_runtime_dry_run"
+  rm -rf "$t"
+}
+
+test_nested_private_runtime_dry_run
+
+test_nested_private_runtime_live() {
+  t=$(new_tmp nestprivlive)
+  if ! command -v dbus-daemon >/dev/null 2>&1 \
+      || ! command -v dbus-send >/dev/null 2>&1; then
+    N=$((N + 1)); PASS=$((PASS + 1))
+    printf 'ok %d - %s # SKIP no dbus-daemon/dbus-send\n' "$N" "test_nested_private_runtime_live"
+    rm -rf "$t"; return
+  fi
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  syspath=$(fake_path_no_managers "$t" pipewire pipewire-pulse wireplumber)
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  # A nested run must never see the host runtime dir: the session gets a
+  # private dir with only the host Wayland socket bridged in.
+  WAYLAND_DISPLAY="wayland-9"; export WAYLAND_DISPLAY
+  touch "$t/run/wayland-9"
+  PIPEWIRE_REMOTE="unix:path=$t/run/host-pipewire"; export PIPEWIRE_REMOTE
+  PULSE_SERVER="unix:$t/run/host-pulse"; export PULSE_SERVER
+  PATH="$t/stub:$syspath"; export PATH
+  sh "$REPO_ROOT/bin/cros-nested" >/dev/null 2>&1
+  status=$?
+  PATH="$SYS_PATH"; export PATH
+  if [ "$status" != "3" ]; then
+    not_ok "test_nested_private_runtime_live" "status $status, want stub status 3"
+    rm -rf "$t"; return
+  fi
+  if ! wait_for "$t/stub/nested-session-stub.env"; then
+    not_ok "test_nested_private_runtime_live" "session stub never ran"
+    rm -rf "$t"; return
+  fi
+  run=$(sed -n 's/^XDG_RUNTIME_DIR=//p' "$t/stub/nested-session-stub.env")
+  link=$(sed -n 's/^wayland_link=//p' "$t/stub/nested-session-stub.env")
+  pwremote=$(sed -n 's/^PIPEWIRE_REMOTE=//p' "$t/stub/nested-session-stub.env")
+  pulse=$(sed -n 's/^PULSE_SERVER=//p' "$t/stub/nested-session-stub.env")
+  ping=$(sed -n 's/^bus_ping=//p' "$t/stub/nested-session-stub.env")
+  case "$run" in
+    "$t/run"|"(unset)"|"")
+      not_ok "test_nested_private_runtime_live" "session kept the host runtime dir: $run"
+      rm -rf "$t"; return ;;
+  esac
+  if [ "$link" != "$t/run/wayland-9" ]; then
+    not_ok "test_nested_private_runtime_live" "wayland bridge is $link"
+    rm -rf "$t"; return
+  fi
+  if [ "$pwremote" != "(unset)" ] || [ "$pulse" != "(unset)" ]; then
+    not_ok "test_nested_private_runtime_live" "host audio env leaked: $pwremote $pulse"
+    rm -rf "$t"; return
+  fi
+  if [ "$ping" != "ok" ]; then
+    not_ok "test_nested_private_runtime_live" "private bus did not answer"
+    rm -rf "$t"; return
+  fi
+  if [ -e "$run" ]; then
+    not_ok "test_nested_private_runtime_live" "private runtime dir leaked: $run"
+    rm -rf "$run" "$t"; return
+  fi
+  if [ -e "$t/stub/pipewire.pwenv" ]; then
+    not_ok "test_nested_private_runtime_live" "pipewire started although missing"
+  else
+    ok "test_nested_private_runtime_live"
+  fi
+  rm -rf "$t"
+}
+
+test_nested_private_runtime_live
+
+test_nested_private_runtime_opt_out() {
+  t=$(new_tmp nestprivoff)
+  if ! command -v dbus-daemon >/dev/null 2>&1 \
+      || ! command -v dbus-send >/dev/null 2>&1; then
+    N=$((N + 1)); PASS=$((PASS + 1))
+    printf 'ok %d - %s # SKIP no dbus-daemon/dbus-send\n' "$N" "test_nested_private_runtime_opt_out"
+    rm -rf "$t"; return
+  fi
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  syspath=$(fake_path_no_managers "$t" pipewire pipewire-pulse wireplumber)
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  CROS_NESTED_PRIVATE_RUNTIME=0; export CROS_NESTED_PRIVATE_RUNTIME
+  WAYLAND_DISPLAY="wayland-9"; export WAYLAND_DISPLAY
+  PATH="$t/stub:$syspath"; export PATH
+  sh "$REPO_ROOT/bin/cros-nested" >/dev/null 2>&1
+  status=$?
+  PATH="$SYS_PATH"; export PATH
+  if [ "$status" != "3" ]; then
+    not_ok "test_nested_private_runtime_opt_out" "status $status, want stub status 3"
+    rm -rf "$t"; return
+  fi
+  run=$(sed -n 's/^XDG_RUNTIME_DIR=//p' "$t/stub/nested-session-stub.env")
+  if [ "$run" = "$t/run" ]; then
+    ok "test_nested_private_runtime_opt_out"
+  else
+    not_ok "test_nested_private_runtime_opt_out" "runtime dir $run, want $t/run"
+  fi
+  rm -rf "$t"
+}
+
+test_nested_private_runtime_opt_out
+
+test_nested_pipewire_started_and_stopped() {
+  t=$(new_tmp nestpw)
+  if ! command -v dbus-daemon >/dev/null 2>&1 \
+      || ! command -v dbus-send >/dev/null 2>&1; then
+    N=$((N + 1)); PASS=$((PASS + 1))
+    printf 'ok %d - %s # SKIP no dbus-daemon/dbus-send\n' "$N" "test_nested_pipewire_started_and_stopped"
+    rm -rf "$t"; return
+  fi
+  live_env "$t"
+  nested_stub_session "$t/stub"
+  pipewire_stub "$t/stub" "pipewire"
+  pipewire_stub "$t/stub" "pipewire-pulse"
+  pipewire_stub "$t/stub" "wireplumber"
+  syspath=$(fake_path_no_managers "$t" pipewire pipewire-pulse wireplumber)
+  CROS_SESSION_BIN="$t/stub/nested-session-stub"; export CROS_SESSION_BIN
+  CROS_NESTED_PIPEWIRE_TIMEOUT=1; export CROS_NESTED_PIPEWIRE_TIMEOUT
+  WAYLAND_DISPLAY="wayland-9"; export WAYLAND_DISPLAY
+  touch "$t/run/wayland-9"
+  PATH="$t/stub:$syspath"; export PATH
+  sh "$REPO_ROOT/bin/cros-nested" >/dev/null 2>&1
+  status=$?
+  PATH="$SYS_PATH"; export PATH
+  if [ "$status" != "3" ]; then
+    not_ok "test_nested_pipewire_started_and_stopped" "status $status, want stub status 3"
+    rm -rf "$t"; return
+  fi
+  run=$(sed -n 's/^XDG_RUNTIME_DIR=//p' "$t/stub/nested-session-stub.env")
+  for name in pipewire pipewire-pulse wireplumber; do
+    if [ ! -f "$t/stub/$name.pwenv" ]; then
+      not_ok "test_nested_pipewire_started_and_stopped" "$name never started"
+      rm -rf "$t"; return
+    fi
+    seen=$(sed -n 's/^XDG_RUNTIME_DIR=//p' "$t/stub/$name.pwenv")
+    if [ "$seen" != "$run" ] || [ "$run" = "$t/run" ]; then
+      not_ok "test_nested_pipewire_started_and_stopped" "$name ran with $seen"
+      rm -rf "$t"; return
+    fi
+    pid=$(sed -n 's/^pid=//p' "$t/stub/$name.pwenv")
+    if kill -0 "$pid" 2>/dev/null; then
+      not_ok "test_nested_pipewire_started_and_stopped" "$name pid $pid survived"
+      kill "$pid" 2>/dev/null || true
+      rm -rf "$t"; return
+    fi
+  done
+  if [ -e "$run" ]; then
+    not_ok "test_nested_pipewire_started_and_stopped" "private runtime dir leaked"
+    rm -rf "$run"
+  else
+    ok "test_nested_pipewire_started_and_stopped"
+  fi
+  rm -rf "$t"
+}
+
+test_nested_pipewire_started_and_stopped
 
 printf '1..%d\n' "$N"
 printf '# pass=%d fail=%d\n' "$PASS" "$FAIL"
