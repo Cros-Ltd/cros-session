@@ -23,7 +23,7 @@ without it the build skips icons.
 
 ## Tests
 
-- `sh tests/test_session.sh` — POSIX sh suite, no extra deps (stubbed
+- `sh tests/test_session.sh`: POSIX sh suite, no extra deps (stubbed
   session/nested environment tests). Must stay green.
 - For live changes, run a nested smoke: headless weston (or your host
   compositor) + `cros-nested` with a private runtime dir. The proven env
@@ -85,7 +85,7 @@ Cros keeps upstream attribution visible and product naming clean:
   logind/elogind, NetworkManager, PipeWire, PAM `include login`). Distro
   specifics only when unavoidable, documented in cros-docs.
 - Session/container tests must use a private runtime dir
-  (`cros-nested` default) with their own PipeWire — never touch the host
+  (`cros-nested` default) with their own PipeWire. Never touch the host
   `/run/user/1000` audio stack.
 - Never commit secrets, tokens, passwords, private IPs, personal hostnames,
   or personal home paths.
