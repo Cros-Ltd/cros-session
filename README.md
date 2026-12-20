@@ -1,24 +1,19 @@
 # cros-session
 
-Cros Wayland session: Ash runs as the desktop compositor on DRM/libseat,
-with no host compositor underneath. Software-GL fallback covers GPU-less
-machines, `xwayland-satellite` covers X11 apps, and the Cros helpers start
-as session children when no service manager supervises them.
+The Cros Wayland session: Ash runs as the desktop compositor on
+DRM/libseat with no host compositor underneath, `xwayland-satellite`
+covers X11 apps, and the Cros helpers start as session children when no
+service manager supervises them. Includes `cros-nested` for nested
+dev/test runs (private runtime dir, own PipeWire — never the host's).
 
-- `bin/cros-session`: session wrapper (env, preflight, companions, restart).
-- `bin/cros-shell`: chrome launcher (flags, local accounts, shell-only).
-- `bin/cros-open-url`, `bin/cros-open-folder`: URL/folder openers.
-- `unlock/`: lock-screen password check over PAM (`cros-lock` service).
-- `data/`: wayland session entry, portals, mime, PAM, features file.
-- `services/`: systemd target, dinit and runit user-service examples.
-- `themes/`: bundled CrosJelly/CrosIcons generators (neo-lacros import).
-- `docs/`: service integration, env reference, manual pilot checks.
+**Status: alpha.** Frozen Chromium pin `160.0.8177.0`, no automatic
+upstream security fixes; see the
+[roadmap](https://github.com/Cros-Ltd/cros-docs/blob/main/ROADMAP.md).
 
-General docs live in the `cros-docs` repo (`../cros-docs`).
+- Install: [cros-docs install guides](https://github.com/Cros-Ltd/cros-docs/blob/main/install/sistema-minimo.md)
+- Contribute: [CONTRIBUTING.md](CONTRIBUTING.md) ·
+  tests: `sh tests/test_session.sh` · build: `meson setup build`
 
-> Aviso: o MVP congela o Chromium no pin de origem
-> (`160.0.8177.0`), sem fixes de segurança automáticos do upstream.
-
-Tests: `sh tests/test_session.sh` (POSIX sh, no deps). Build:
-`meson setup build && ninja -C build` (PAM + Python 3; icons need
-`-Dchromium-src=/path/to/chromium/src`).
+Themes (CrosJelly/CrosIcons generators) are imported from neo-lacros by
+Shadichy (BSD-3-Clause); session work builds on AuraDE (https://github.com/Cam396/aurade).
+See `NOTICE` and `themes/NOTICE`.
